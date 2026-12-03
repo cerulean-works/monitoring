@@ -140,9 +140,9 @@ docker compose up -d
 docker compose restart prometheus
 ```
 
-Network data collected before this change is container traffic. If a host interface has the same name as a container interface (`eth0`), one artificial spike may appear at the switch.
+Network data collected before this change is container traffic. Interfaces present in both the container and the host (always `lo`, and `eth0` on some hosts) show one artificial spike at the switch, when the counter jumps to the host's total since boot. On long-running hosts it can be hundreds of Gb/s on `lo`. The Network Bandwidth device list omits `lo`, but the Node Exporter dashboard includes it: ignore its network values for any range covering the switch.
 
-Open Grafana's **Network Bandwidth** dashboard and select an instance and devices. It shows receive/transmit throughput, link utilization, transferred volume, packets, errors, and drops. The **Device** list omits loopback, container, bridge, bond, VLAN, and tunnel interfaces so that totals do not count the same traffic twice. Link utilization uses the negotiated speed of the interface and has no data for interfaces that do not report one, such as many virtual NICs.
+Open Grafana's **Network Bandwidth** dashboard and select an instance and devices. It shows receive/transmit throughput, link utilization, transferred volume, packets, errors, and drops. The **Device** list omits loopback, container, bridge, bond, VLAN, and tunnel interfaces so that totals do not count the same traffic twice. Link utilization uses the speed reported by the interface. Many virtual NICs report none; enter their bandwidth in **Link capacity (Gb/s)** to show utilization. The value is a fallback only, applies to every selected interface without a reported speed, and defaults to `0` (disabled). Change the default in `grafana/dashboards/network-bandwidth.json` to make it permanent.
 
 Verify collection in Prometheus with:
 

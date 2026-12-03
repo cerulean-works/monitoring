@@ -75,6 +75,25 @@
           ]
         },
         "options": []
+      },
+      {
+        "name": "link_gbps",
+        "label": "Link capacity (Gb/s)",
+        "description": "Used only for interfaces that report no speed. 0 disables it.",
+        "type": "textbox",
+        "query": "0",
+        "current": {
+          "selected": true,
+          "text": "0",
+          "value": "0"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "0",
+            "value": "0"
+          }
+        ]
       }
     ]
   },
@@ -294,7 +313,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(label_replace(100 * rate(node_network_receive_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"}[$__rate_interval]) / on (instance, device) (node_network_speed_bytes{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} > 0), \"direction\", \"rx\", \"\", \"\") or label_replace(100 * rate(node_network_transmit_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"}[$__rate_interval]) / on (instance, device) (node_network_speed_bytes{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} > 0), \"direction\", \"tx\", \"\", \"\"))",
+          "expr": "max(label_replace(100 * rate(node_network_receive_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"}[$__rate_interval]) / on (instance, device) ((node_network_speed_bytes{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} > 0) or on (instance, device) ((0 * node_network_receive_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} + $link_gbps * 125000000) > 0)), \"direction\", \"rx\", \"\", \"\") or label_replace(100 * rate(node_network_transmit_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"}[$__rate_interval]) / on (instance, device) ((node_network_speed_bytes{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} > 0) or on (instance, device) ((0 * node_network_receive_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} + $link_gbps * 125000000) > 0)), \"direction\", \"tx\", \"\", \"\"))",
           "legendFormat": "Utilization",
           "range": true,
           "refId": "A"
@@ -415,7 +434,7 @@
     {
       "id": 7,
       "title": "Receive link utilization",
-      "description": "Share of the negotiated link speed. No data if the interface reports no speed.",
+      "description": "Share of the reported link speed, or of Link capacity for interfaces that report none. No data if neither is available.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -466,7 +485,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "100 * rate(node_network_receive_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"}[$__rate_interval]) / on (instance, device) (node_network_speed_bytes{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} > 0)",
+          "expr": "100 * rate(node_network_receive_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"}[$__rate_interval]) / on (instance, device) ((node_network_speed_bytes{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} > 0) or on (instance, device) ((0 * node_network_receive_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} + $link_gbps * 125000000) > 0))",
           "legendFormat": "{{device}} @ {{instance}}",
           "range": true,
           "refId": "A"
@@ -667,7 +686,7 @@
     {
       "id": 11,
       "title": "Transmit link utilization",
-      "description": "Share of the negotiated link speed. No data if the interface reports no speed.",
+      "description": "Share of the reported link speed, or of Link capacity for interfaces that report none. No data if neither is available.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -718,7 +737,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "100 * rate(node_network_transmit_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"}[$__rate_interval]) / on (instance, device) (node_network_speed_bytes{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} > 0)",
+          "expr": "100 * rate(node_network_transmit_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"}[$__rate_interval]) / on (instance, device) ((node_network_speed_bytes{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} > 0) or on (instance, device) ((0 * node_network_receive_bytes_total{job=\"node_exporter\",instance=~\"$instance\",device=~\"$device\"} + $link_gbps * 125000000) > 0))",
           "legendFormat": "{{device}} @ {{instance}}",
           "range": true,
           "refId": "A"
