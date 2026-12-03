@@ -28,11 +28,30 @@ services:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
       - '--path.rootfs=/rootfs'
+      # Byte counters come from network-exporter; this container only sees its own interfaces.
+      - '--no-collector.netdev'
       - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
     volumes:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /:/rootfs:ro
+    restart: unless-stopped
+
+  # Reads the host's interface counters without joining the host network.
+  network-exporter:
+    container_name: network-exporter
+    image: prom/node-exporter:v1.12.1
+    read_only: true
+    cap_drop:
+      - ALL
+    command:
+      - '--path.procfs=/hostnet'
+      - '--collector.disable-defaults'
+      - '--collector.netdev'
+      - '--no-collector.netdev.netlink'
+      - '--collector.netdev.device-exclude=^veth.*'
+    volumes:
+      - /proc/1/net/dev:/hostnet/net/dev:ro
     restart: unless-stopped
 
   process-exporter:
