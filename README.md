@@ -10,6 +10,7 @@ A Docker Compose stack for host and process metrics, optional GPU and vLLM metri
 | **Grafana** | `http://localhost:3000` | Metrics visualization (credentials are configured in `.env`) |
 | **DCGM Exporter** (GPU mode only) | `http://dcgm-exporter:9400/metrics` (Compose network only) | NVIDIA GPU metrics exporter |
 | **Node Exporter** | `http://node-exporter:9100/metrics` (Compose network only) | Host hardware & OS metrics exporter (via `/proc`, `/sys`, `/` mounts) |
+| **network-exporter** | `http://network-exporter:9100/metrics` (Compose network only) | Host network interface counters (bandwidth, packets, errors, drops) |
 | **process-exporter** | `http://process-exporter:9256/metrics` (Compose network only) | Host process groups: CPU, memory, disk I/O, threads, and file descriptors |
 | **Loki** (logs enabled only) | `http://loki:3100` (Compose network only) | Local log storage; provisioned automatically in Grafana when enabled |
 | **Grafana Alloy** (logs enabled only) | Compose service only | Reads vLLM systemd journal entries and sends them to Loki |
@@ -67,7 +68,7 @@ docker compose logs -f
 docker compose down
 ```
 
-This first prepares data storage automatically, then runs Node Exporter, process-exporter, Prometheus, and Grafana. Open Grafana's **Node Exporter Dashboard** for host metrics or **Process Monitoring** for process-group metrics. DCGM Exporter, its Prometheus scrape job, Loki, and Alloy are absent in this mode; no host journals are mounted or collected. GPU dashboards remain provisioned and show no current GPU data. vLLM metrics panels require a configured vLLM endpoint, and log panels require log collection to be enabled separately.
+This first prepares data storage automatically, then runs Node Exporter, network-exporter, process-exporter, Prometheus, and Grafana. Open Grafana's **Node Exporter Dashboard** for host metrics, **Network Bandwidth** for interface traffic, or **Process Monitoring** for process-group metrics. DCGM Exporter, its Prometheus scrape job, Loki, and Alloy are absent in this mode; no host journals are mounted or collected. GPU dashboards remain provisioned and show no current GPU data. vLLM metrics panels require a configured vLLM endpoint, and log panels require log collection to be enabled separately.
 
 ### With an NVIDIA GPU
 
@@ -124,7 +125,32 @@ docker compose ps
 # Prometheus targets: http://localhost:9090/targets
 ```
 
-The default configuration lists five services, including the one-shot `storage-init` service, which normally shows `Exited (0)` in `docker compose ps -a`. Four services remain running. GPU monitoring adds one (`dcgm-exporter`); log collection adds two (`loki` and `alloy`). On the Prometheus targets page, `node_exporter` and `process_exporter` should become healthy in every mode and `dcgm_exporter` should appear only in GPU mode. Grafana's Loki data source appears only when logs are enabled.
+The default configuration lists six services, including the one-shot `storage-init` service, which normally shows `Exited (0)` in `docker compose ps -a`. Five services remain running. GPU monitoring adds one (`dcgm-exporter`); log collection adds two (`loki` and `alloy`). On the Prometheus targets page, `node_exporter`, `network_exporter`, and `process_exporter` should become healthy in every mode and `dcgm_exporter` should appear only in GPU mode. Grafana's Loki data source appears only when logs are enabled.
+
+## Bandwidth monitoring
+
+`network-exporter` is included in every mode. It is a second Node Exporter instance running only the `netdev` collector against a read-only mount of the host's `/proc/1/net/dev`. Node Exporter on the bridge network would otherwise report its own container interfaces instead of the machine's. The service needs no host networking, added capabilities, or published port. `veth*` interfaces are excluded to limit the number of series. On Docker Desktop or OrbStack, the counters belong to the Docker Linux VM.
+
+Prometheus rewrites the `job` and `instance` labels of these metrics to those of Node Exporter, so the Node Exporter and vLLM dashboards also show host traffic. Scrape health is reported separately as `up{job="network_exporter"}`.
+
+For an existing deployment, start the new service and restart Prometheus to load the added scrape job:
+
+```bash
+docker compose up -d
+docker compose restart prometheus
+```
+
+Network data collected before this change is container traffic. If a host interface has the same name as a container interface (`eth0`), one artificial spike may appear at the switch.
+
+Open Grafana's **Network Bandwidth** dashboard and select an instance and devices. It shows receive/transmit throughput, link utilization, transferred volume, packets, errors, and drops. The **Device** list omits loopback, container, bridge, bond, VLAN, and tunnel interfaces so that totals do not count the same traffic twice. Link utilization uses the negotiated speed of the interface and has no data for interfaces that do not report one, such as many virtual NICs.
+
+Verify collection in Prometheus with:
+
+```promql
+up{job="network_exporter"}
+rate(node_network_receive_bytes_total[1m]) * 8
+rate(node_network_transmit_bytes_total[1m]) * 8
+```
 
 ## Process monitoring
 
@@ -276,6 +302,7 @@ Every image in `docker-compose.yaml`, `docker-compose.gpu.yaml`, and `docker-com
 | :--- | :--- |
 | DCGM Exporter | `nvcr.io/nvidia/k8s/dcgm-exporter:2.1.4-2.3.1-ubuntu20.04` |
 | Node Exporter | `prom/node-exporter:v1.12.1` |
+| network-exporter | `prom/node-exporter:v1.12.1` |
 | process-exporter | `ncabatoff/process-exporter:0.8.7` |
 | Prometheus | `prom/prometheus:v3.13.2` |
 | Storage initialization | `prom/prometheus:v3.13.2` (shell entrypoint) |
