@@ -208,6 +208,11 @@ class Collector:
             stop.wait(self.interval)
 
 
+# pending reasons that mean "waiting for its turn or for free resources"; others (held,
+# dependency, QOS/account limits, unavailable nodes) can wait forever and would swamp the max
+SCHEDULER_REASONS = {"Priority", "Resources", "None"}
+
+
 class SqueueCollector(Collector):
     name = "squeue"
 
@@ -244,12 +249,15 @@ class SqueueCollector(Collector):
                 m.add("slurm_jobs_pending_reason", 1,
                       {"partition": part, "reason": j.get("state_reason", "")},
                       "Pending jobs by reason", inc=True)
-                wait = now - num(j.get("submit_time"), now)
-                m.add("slurm_jobs_pending_wait_seconds_max", 0, {"partition": part},
-                      "Longest current pending time per partition")
-                fam = m._families["slurm_jobs_pending_wait_seconds_max"][2]
+                fam = m._families.setdefault("slurm_jobs_pending_wait_seconds_max", [
+                    "gauge", "Longest current wait since eligible time of pending jobs whose reason "
+                    "is Priority or Resources", {}])[2]
                 k = (("partition", part),)
-                fam[k] = max(fam.get(k, 0), round(wait))
+                fam.setdefault(k, 0)
+                if j.get("state_reason", "") in SCHEDULER_REASONS:
+                    since = ts(num(j.get("eligible_time"))) or ts(num(j.get("submit_time")))
+                    if since:
+                        fam[k] = max(fam[k], round(max(now - since, 0)))
 
             if self.args.per_account:
                 lbl = {"account": j.get("account", ""), "state": state}
@@ -317,6 +325,13 @@ class NodesCollector(Collector):
                                & set(states))
 
             m.add("slurm_nodes", 1, {"state": base}, "Nodes by base state", inc=True)
+            # cluster totals count each node once; partitions overlap, so their sums do not
+            m.add("slurm_cluster_gpus_total", gpus, None, "GPUs in the cluster", inc=True)
+            m.add("slurm_cluster_gpus_alloc", agpus, None, "Allocated GPUs in the cluster", inc=True)
+            m.add("slurm_cluster_gpus_idle", 0 if unavailable else max(gpus - agpus, 0), None,
+                  "Idle GPUs on available (not down/drained) nodes in the cluster", inc=True)
+            m.add("slurm_cluster_cpus_total", cpus, None, "CPUs in the cluster", inc=True)
+            m.add("slurm_cluster_cpus_alloc", acpus, None, "Allocated CPUs in the cluster", inc=True)
             for f in flags:
                 m.add("slurm_nodes_flag", 1, {"flag": f}, "Nodes carrying a state flag (DRAIN, PLANNED, ...)", inc=True)
 

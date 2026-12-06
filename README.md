@@ -230,6 +230,10 @@ slurm_partition_gpus_alloc / slurm_partition_gpus_total
 histogram_quantile(0.9, sum by (le, partition) (rate(slurm_sacct_job_wait_seconds_bucket[6h])))
 ```
 
+Open Grafana's **Slurm** dashboard and optionally narrow the **Partition** list. It shows pipeline health (worker scrape, collectors, time since the last push, `sacct` lag, rejected pushes, fair-share), the queue (running and pending jobs, pending reasons, longest wait), GPU and node allocation, finished jobs of the monitored accounts (outcomes, queue wait, CPU and memory efficiency, GPU-hours), and slurmctld scheduler statistics. **Cluster GPUs** counts each node once and ignores the partition filter; partitions can share nodes, so per-partition panels count a shared node in each of its partitions. **Longest pending wait** covers only jobs pending for `Priority` or `Resources`, measured from eligible time: held, dependency, and QOS- or account-limited jobs can wait indefinitely. Finished-job panels lag by the agent's `sacct` delay (10 minutes by default), and their counters restart from zero when `slurm-worker` restarts; `increase()` handles the reset. Per-account panels are empty when `SLURM_WORKER_PER_ACCOUNT=0`. **My fair-share** needs `SLURM_WORKER_USER` set to the Slurm user whose fair-share to show.
+
+Prometheus and Grafana read `prometheus/` and `grafana/` through bind mounts. A deployment tool that replaces the whole checkout instead of updating it in place, as Dokploy does, leaves running containers on the deleted files: new scrape jobs and dashboards appear only once those containers are recreated. Recreate them after such a deploy, or add `--force-recreate` to the tool's compose command.
+
 ## vLLM and systemd logs
 
 vLLM monitoring is optional in both modes. If you have a reachable vLLM endpoint, create and edit its local target file:
