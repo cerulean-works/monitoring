@@ -87,6 +87,7 @@ services:
       SLURM_INGEST_USER: ${SLURM_WORKER_USER:-}
       SLURM_INGEST_PER_ACCOUNT: ${SLURM_WORKER_PER_ACCOUNT:-1}
       SLURM_INGEST_PER_USER: ${SLURM_WORKER_PER_USER:-0}
+      SLURM_INGEST_FOCUS_ACCOUNTS: ${SLURM_WORKER_FOCUS_ACCOUNTS:-}
     volumes:
       - slurm-worker-data:/data
     restart: unless-stopped
