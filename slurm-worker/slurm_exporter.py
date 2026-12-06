@@ -1,0 +1,846 @@
+#!/usr/bin/env python3
+"""User-space Prometheus exporter for Slurm.
+
+Runs as an ordinary user (no root, no pip install: stdlib only, Python >= 3.6).
+Collectors run in background threads on their own interval and cache their
+output; a scrape of /metrics only returns the cached text, so Prometheus
+never directly drives load on slurmctld / slurmdbd.
+
+Collectors:
+  squeue  - job counts / CPUs / GPUs by partition & state, pending reasons
+  nodes   - node states, per-node and per-partition CPU / memory / GPU usage
+  sacct   - finished-job counters (count, wait, runtime, CPU/GPU-seconds)
+  sdiag   - slurmctld scheduler and RPC statistics
+  sshare  - fair-share factors (yours, and accounts with usage)
+"""
+
+import argparse
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections import defaultdict
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+
+log = logging.getLogger("slurm_exporter")
+
+GPU_TRES_RE = re.compile(r"gres/gpu(?::[^=,]+)?=(\d+)")
+# gpu:H200:8(S:0-1)  /  gpu:6(IDX:0-4,7)  /  gpu:a100:2
+GPU_GRES_RE = re.compile(r"(?:^|,)gpu(?::([A-Za-z0-9_.\-]+))?:(\d+)")
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def num(v, default=0):
+    """Unwrap Slurm's {"set":..,"infinite":..,"number":..} JSON numbers."""
+    if isinstance(v, dict):
+        if not v.get("set", True) or v.get("infinite"):
+            return default
+        return v.get("number", default)
+    if v is None:
+        return default
+    return v
+
+
+NO_VAL = 0xFFFFFFF0  # Slurm's NO_VAL / INFINITE sentinels sit at the top of uint32
+
+
+def ts(v):
+    """A unix timestamp, or 0 when unset (Slurm uses 0 or NO_VAL)."""
+    v = num(v)
+    return 0 if not v or v >= NO_VAL else v
+
+
+def first(v, default="UNKNOWN"):
+    if isinstance(v, list):
+        return v[0] if v else default
+    return v or default
+
+
+def gpus_from_tres(s):
+    if not s:
+        return 0
+    m = GPU_TRES_RE.findall(s)
+    return sum(int(x) for x in m)
+
+
+def gpus_from_gres(s):
+    if not s:
+        return 0
+    # strip "(IDX:0-4,7)" / "(S:0-1)" groups first, they may contain commas
+    s = re.sub(r"\([^)]*\)", "", s)
+    return sum(int(c) for _, c in GPU_GRES_RE.findall(s))
+
+
+def esc(v):
+    return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def run_json(cmd, timeout):
+    t0 = time.time()
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError("%s exited %d: %s" % (" ".join(cmd), p.returncode,
+                                                 p.stderr.strip()[:300]))
+    data = json.loads(p.stdout)
+    log.debug("%s took %.2fs", cmd[0], time.time() - t0)
+    return data
+
+
+class Metrics:
+    """Tiny builder for Prometheus text exposition format."""
+
+    def __init__(self):
+        self._families = {}  # name -> [type, help, {labels_tuple: value}]
+
+    def add(self, name, value, labels=None, help="", mtype="gauge", inc=False):
+        fam = self._families.setdefault(name, [mtype, help, {}])
+        key = tuple(sorted((labels or {}).items()))
+        if inc:
+            fam[2][key] = fam[2].get(key, 0) + value
+        else:
+            fam[2][key] = value
+
+    def observe(self, name, value, buckets, labels=None, help=""):
+        """Add one observation to a cumulative histogram."""
+        fam = self._families.setdefault(name, ["histogram", help, {}])
+        key = tuple(sorted((labels or {}).items()))
+        h = fam[2].get(key)
+        if h is None:
+            h = fam[2][key] = {"buckets": list(buckets), "counts": [0] * len(buckets),
+                               "sum": 0.0, "count": 0}
+        for i, b in enumerate(h["buckets"]):
+            if value <= b:
+                h["counts"][i] += 1
+        h["sum"] += value
+        h["count"] += 1
+
+    def render(self):
+        out = []
+        for name, (mtype, help, samples) in self._families.items():
+            if help:
+                out.append("# HELP %s %s" % (name, help))
+            out.append("# TYPE %s %s" % (name, mtype))
+            for key, val in samples.items():
+                if mtype == "histogram":
+                    base = ",".join('%s="%s"' % (k, esc(v)) for k, v in key)
+                    sep = "," if base else ""
+                    for b, c in zip(val["buckets"], val["counts"]):
+                        out.append('%s_bucket{%s%sle="%s"} %d' % (name, base, sep, fmt(float(b)), c))
+                    out.append('%s_bucket{%s%sle="+Inf"} %d' % (name, base, sep, val["count"]))
+                    lb = "{%s}" % base if base else ""
+                    out.append("%s_sum%s %s" % (name, lb, fmt(round(val["sum"], 3))))
+                    out.append("%s_count%s %d" % (name, lb, val["count"]))
+                elif key:
+                    lbl = ",".join('%s="%s"' % (k, esc(v)) for k, v in key)
+                    out.append("%s{%s} %s" % (name, lbl, fmt(val)))
+                else:
+                    out.append("%s %s" % (name, fmt(val)))
+        return "\n".join(out) + "\n" if out else ""
+
+
+def fmt(v):
+    if isinstance(v, float):
+        return repr(v)
+    return str(v)
+
+
+# --------------------------------------------------------------------------- #
+# collectors
+# --------------------------------------------------------------------------- #
+class Collector:
+    name = "base"
+
+    def __init__(self, args):
+        self.args = args
+        self.interval = getattr(args, "%s_interval" % self.name)
+        self.text = ""
+        self.last_success = 0.0
+        self.last_duration = 0.0
+        self.ok = 0
+        self.errors = 0
+        self.lock = threading.Lock()
+
+    # A run is split in two so the work can happen on different machines:
+    #   fetch()   runs the Slurm command           (agent / standalone)
+    #   process() turns its JSON into metrics text (worker / standalone)
+    #   commit()  advances state once the data is safely delivered
+    def fetch(self):  # -> (data, meta)
+        raise NotImplementedError
+
+    def process(self, data, meta):  # -> str
+        raise NotImplementedError
+
+    def commit(self, meta):
+        pass
+
+    def collect(self):  # -> str
+        data, meta = self.fetch()
+        text = self.process(data, meta)
+        self.commit(meta)
+        return text
+
+    def run_once(self):
+        t0 = time.time()
+        try:
+            text = self.collect()
+            with self.lock:
+                self.text = text
+                self.ok = 1
+                self.last_success = time.time()
+        except Exception as e:  # keep serving last good data
+            log.warning("collector %s failed: %s", self.name, e)
+            with self.lock:
+                self.ok = 0
+                self.errors += 1
+        self.last_duration = time.time() - t0
+
+    def loop(self, stop):
+        while not stop.is_set():
+            self.run_once()
+            stop.wait(self.interval)
+
+
+# pending reasons that mean "waiting for its turn or for free resources"; others (held,
+# dependency, QOS/account limits, unavailable nodes) can wait forever and would swamp the max
+SCHEDULER_REASONS = {"Priority", "Resources", "None"}
+
+
+class SqueueCollector(Collector):
+    name = "squeue"
+
+    def fetch(self):
+        return run_json(["squeue", "--json"], self.args.timeout), {"collected_at": time.time()}
+
+    def process(self, data, meta):
+        now = meta.get("collected_at") or time.time()
+        m = Metrics()
+        me = self.args.user
+        # priority of every pending job per partition, to rank your own pending jobs
+        pend_prio = defaultdict(list)
+        for j in data.get("jobs", []):
+            if first(j.get("job_state")) == "PENDING":
+                for p in (j.get("partition") or "").split(","):
+                    pend_prio[p].append(num(j.get("priority")))
+        for j in data.get("jobs", []):
+            state = first(j.get("job_state"))
+            part = j.get("partition", "")
+            running = state in ("RUNNING", "COMPLETING", "SUSPENDED")
+            tres = j.get("tres_alloc_str") if running else None
+            tres = tres or j.get("tres_req_str", "")
+            cpus = num(j.get("cpus"))
+            gpus = gpus_from_tres(tres)
+            nodes = num(j.get("node_count"))
+            base = {"partition": part, "state": state}
+
+            m.add("slurm_jobs", 1, base, "Jobs in the queue", inc=True)
+            m.add("slurm_job_cpus", cpus, base, "CPUs of queued jobs (allocated if running, requested if pending)", inc=True)
+            m.add("slurm_job_gpus", gpus, base, "GPUs of queued jobs (allocated if running, requested if pending)", inc=True)
+            m.add("slurm_job_nodes", nodes, base, "Nodes of queued jobs", inc=True)
+
+            if state == "PENDING":
+                m.add("slurm_jobs_pending_reason", 1,
+                      {"partition": part, "reason": j.get("state_reason", "")},
+                      "Pending jobs by reason", inc=True)
+                fam = m._families.setdefault("slurm_jobs_pending_wait_seconds_max", [
+                    "gauge", "Longest current wait since eligible time of pending jobs whose reason "
+                    "is Priority or Resources", {}])[2]
+                k = (("partition", part),)
+                fam.setdefault(k, 0)
+                if j.get("state_reason", "") in SCHEDULER_REASONS:
+                    since = ts(num(j.get("eligible_time"))) or ts(num(j.get("submit_time")))
+                    if since:
+                        fam[k] = max(fam[k], round(max(now - since, 0)))
+
+            if self.args.per_account:
+                lbl = {"account": j.get("account", ""), "state": state}
+                m.add("slurm_account_jobs", 1, lbl, "Jobs per account", inc=True)
+                m.add("slurm_account_gpus", gpus, lbl, "GPUs per account", inc=True)
+                m.add("slurm_account_cpus", cpus, lbl, "CPUs per account", inc=True)
+            if self.args.per_user:
+                lbl = {"user": j.get("user_name", ""), "state": state}
+                m.add("slurm_user_jobs", 1, lbl, "Jobs per user", inc=True)
+                m.add("slurm_user_gpus", gpus, lbl, "GPUs per user", inc=True)
+                m.add("slurm_user_cpus", cpus, lbl, "CPUs per user", inc=True)
+
+            # Your own jobs: per-job series are fine because cardinality is small.
+            if me and j.get("user_name") == me:
+                lbl = {"job_id": str(j.get("job_id")), "name": j.get("name", ""),
+                       "partition": part, "state": state}
+                m.add("slurm_my_job_info", 1, lbl, "Info about your own jobs")
+                jl = {"job_id": str(j.get("job_id"))}
+                if running:
+                    m.add("slurm_my_job_start_time_seconds", num(j.get("start_time")), jl,
+                          "Start time of your running jobs (unix)")
+                    tl = num(j.get("time_limit"))
+                    if tl:
+                        m.add("slurm_my_job_end_time_seconds",
+                              num(j.get("start_time")) + tl * 60, jl,
+                              "Time-limit expiry of your running jobs (unix)")
+                else:
+                    m.add("slurm_my_job_submit_time_seconds", num(j.get("submit_time")), jl,
+                          "Submit time of your pending jobs (unix)")
+                    prio = num(j.get("priority"))
+                    m.add("slurm_my_job_priority", prio, jl, "Priority of your pending jobs")
+                    p0 = (part or "").split(",")[0]
+                    ahead = sum(1 for x in pend_prio.get(p0, []) if x > prio)
+                    m.add("slurm_my_job_pending_ahead", ahead, dict(jl, partition=p0),
+                          "Pending jobs with higher priority in the same partition")
+                    m.add("slurm_my_job_pending_reason", 1, dict(jl, reason=j.get("state_reason", "")),
+                          "Pending reason of your jobs")
+                m.add("slurm_my_job_gpus", gpus, jl, "GPUs of your jobs")
+        return m.render()
+
+
+class NodesCollector(Collector):
+    name = "nodes"
+
+    def fetch(self):
+        return run_json(["scontrol", "show", "nodes", "--json"], self.args.timeout), {"collected_at": time.time()}
+
+    def process(self, data, meta):
+        now = meta.get("collected_at") or time.time()
+        m = Metrics()
+        part_filter = self.args.partitions
+        for n in data.get("nodes", []):
+            states = n.get("state") or ["UNKNOWN"]
+            base = states[0]
+            flags = states[1:]
+            parts = n.get("partitions") or []
+            cpus = num(n.get("cpus"))
+            acpus = num(n.get("alloc_cpus"))
+            mem = num(n.get("real_memory"))
+            amem = num(n.get("alloc_memory"))
+            gpus = gpus_from_gres(n.get("gres", ""))
+            agpus = gpus_from_gres(n.get("gres_used", ""))
+            unavailable = bool({"DOWN", "DRAIN", "FAIL", "NOT_RESPONDING",
+                                "MAINTENANCE", "REBOOT_REQUESTED", "POWERED_DOWN"}
+                               & set(states))
+
+            m.add("slurm_nodes", 1, {"state": base}, "Nodes by base state", inc=True)
+            # cluster totals count each node once; partitions overlap, so their sums do not
+            m.add("slurm_cluster_gpus_total", gpus, None, "GPUs in the cluster", inc=True)
+            m.add("slurm_cluster_gpus_alloc", agpus, None, "Allocated GPUs in the cluster", inc=True)
+            m.add("slurm_cluster_gpus_idle", 0 if unavailable else max(gpus - agpus, 0), None,
+                  "Idle GPUs on available (not down/drained) nodes in the cluster", inc=True)
+            m.add("slurm_cluster_cpus_total", cpus, None, "CPUs in the cluster", inc=True)
+            m.add("slurm_cluster_cpus_alloc", acpus, None, "Allocated CPUs in the cluster", inc=True)
+            for f in flags:
+                m.add("slurm_nodes_flag", 1, {"flag": f}, "Nodes carrying a state flag (DRAIN, PLANNED, ...)", inc=True)
+
+            if self.args.per_node:
+                nl = {"node": n.get("name", "")}
+                m.add("slurm_node_cpus_total", cpus, nl, "CPUs on node")
+                m.add("slurm_node_cpus_alloc", acpus, nl, "Allocated CPUs on node")
+                m.add("slurm_node_memory_bytes_total", mem * 1048576, nl, "Real memory on node")
+                m.add("slurm_node_memory_bytes_alloc", amem * 1048576, nl, "Allocated memory on node")
+                m.add("slurm_node_gpus_total", gpus, nl, "GPUs on node")
+                m.add("slurm_node_gpus_alloc", agpus, nl, "Allocated GPUs on node")
+                m.add("slurm_node_cpu_load", num(n.get("cpu_load")) / 100.0, nl, "CPU load average")
+                m.add("slurm_node_state", 1, dict(nl, state=base,
+                      flags="+".join(flags)), "Node state (info metric)")
+
+            for p in parts:
+                if part_filter and p not in part_filter:
+                    continue
+                pl = {"partition": p}
+                m.add("slurm_partition_nodes", 1, dict(pl, state=base), "Nodes per partition by state", inc=True)
+                m.add("slurm_partition_cpus_total", cpus, pl, "CPUs in partition", inc=True)
+                m.add("slurm_partition_cpus_alloc", acpus, pl, "Allocated CPUs in partition", inc=True)
+                m.add("slurm_partition_gpus_total", gpus, pl, "GPUs in partition", inc=True)
+                m.add("slurm_partition_gpus_alloc", agpus, pl, "Allocated GPUs in partition", inc=True)
+                m.add("slurm_partition_gpus_idle", 0 if unavailable else max(gpus - agpus, 0), pl,
+                      "Idle GPUs on available (not down/drained) nodes in partition", inc=True)
+                m.add("slurm_partition_cpus_idle", 0 if unavailable else max(cpus - acpus, 0), pl,
+                      "Idle CPUs on available (not down/drained) nodes in partition", inc=True)
+        return m.render()
+
+
+FINISHED_STATES = "CA,CD,DL,F,NF,OOM,PR,TO,BF"
+WAIT_BUCKETS = (60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 3 * 86400, 7 * 86400)
+ELAPSED_BUCKETS = (60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 4 * 86400, 7 * 86400)
+EFF_BUCKETS = (0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0, 1.5)
+
+JOB_DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id INTEGER PRIMARY KEY,
+    array_job_id INTEGER, array_task_id INTEGER,
+    name TEXT, user TEXT, account TEXT, partition TEXT, qos TEXT,
+    state TEXT, exit_code INTEGER, signal TEXT,
+    submit INTEGER, eligible INTEGER, start INTEGER, end INTEGER,
+    wait_s INTEGER, elapsed_s INTEGER, time_limit_min INTEGER,
+    nodes INTEGER, nodelist TEXT, cpus INTEGER, gpus INTEGER, mem_alloc_mb INTEGER,
+    cpu_used_s REAL, max_rss_bytes INTEGER, disk_read_bytes INTEGER, disk_write_bytes INTEGER,
+    cpu_eff REAL, mem_eff REAL, gpu_hours REAL,
+    working_directory TEXT, submit_line TEXT
+);
+CREATE INDEX IF NOT EXISTS jobs_end ON jobs(end);
+CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user);
+CREATE INDEX IF NOT EXISTS jobs_account ON jobs(account);
+"""
+
+
+def tres_list(lst, typ, name=None):
+    """Sum TRES counts of a type; name matches "gpu" and "gpu:h200" but not "gpumem"."""
+    tot = 0
+    for x in lst or []:
+        if x.get("type") != typ:
+            continue
+        n = x.get("name") or ""
+        if name is not None and n != name and not n.startswith(name + ":"):
+            continue
+        tot += x.get("count", 0) or 0
+    return tot
+
+
+def summarize_job(j):
+    """Flatten one sacct --json job (with steps) into a record."""
+    t = j.get("time", {})
+    alloc = (j.get("tres") or {}).get("allocated") or []
+    cpus = tres_list(alloc, "cpu")
+    gpus = tres_list(alloc, "gres", "gpu")
+    mem_mb = tres_list(alloc, "mem")
+    nnodes = tres_list(alloc, "node") or 1
+    elapsed = num(t.get("elapsed"))
+    st, sub, end = ts(t.get("start")), ts(t.get("submission")), ts(t.get("end"))
+    if st and end and st > end:
+        st = 0
+    wait = max(st - sub, 0) if st and sub else 0
+
+    cpu_ms = 0
+    max_rss = 0
+    rd = wr = 0
+    for s in j.get("steps") or []:
+        u = (s.get("tres") or {}).get("requested") or {}
+        cpu_ms += tres_list(u.get("total"), "cpu")
+        max_rss = max(max_rss, tres_list(u.get("max"), "mem"))
+        rd += tres_list(u.get("total"), "fs", "disk")
+        c = (s.get("tres") or {}).get("consumed") or {}
+        wr += tres_list(c.get("total"), "fs", "disk")
+    cpu_used = cpu_ms / 1000.0
+    cpu_eff = cpu_used / (elapsed * cpus) if elapsed and cpus else None
+    per_node_mem = mem_mb * 1048576.0 / nnodes if mem_mb else 0
+    mem_eff = max_rss / per_node_mem if per_node_mem and max_rss else None
+
+    ec = j.get("exit_code") or {}
+    arr = j.get("array") or {}
+    return {
+        "job_id": j.get("job_id"),
+        "array_job_id": num(arr.get("job_id")) or None,
+        "array_task_id": num(arr.get("task_id"), None),
+        "name": j.get("name", ""), "user": j.get("user", ""),
+        "account": j.get("account", ""), "partition": j.get("partition", ""),
+        "qos": j.get("qos", ""),
+        "state": first((j.get("state") or {}).get("current")),
+        "exit_code": num(ec.get("return_code")),
+        "signal": ((ec.get("signal") or {}).get("name") or ""),
+        "submit": sub, "eligible": ts(t.get("eligible")), "start": st, "end": end,
+        "wait_s": wait, "elapsed_s": elapsed, "time_limit_min": num(t.get("limit")),
+        "nodes": nnodes, "nodelist": j.get("nodes", ""), "cpus": cpus, "gpus": gpus,
+        "mem_alloc_mb": mem_mb, "cpu_used_s": cpu_used, "max_rss_bytes": max_rss,
+        "disk_read_bytes": rd, "disk_write_bytes": wr,
+        "cpu_eff": cpu_eff, "mem_eff": mem_eff, "gpu_hours": elapsed * gpus / 3600.0,
+        "working_directory": j.get("working_directory", ""),
+        "submit_line": j.get("submit_line", ""),
+    }
+
+
+class JobDB:
+    """Per-job records in SQLite: unlimited detail, no Prometheus cardinality cost."""
+
+    def __init__(self, path):
+        import sqlite3
+        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        self.conn.executescript(JOB_DB_SCHEMA)
+        self.cols = None
+        self.lock = threading.Lock()
+
+    def has(self, job_id):
+        with self.lock:
+            return self.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (job_id,)).fetchone() is not None
+
+    def upsert(self, recs):
+        if not recs:
+            return
+        cols = list(recs[0].keys())
+        sql = "INSERT OR REPLACE INTO jobs (%s) VALUES (%s)" % (
+            ",".join(cols), ",".join("?" * len(cols)))
+        with self.lock, self.conn:
+            self.conn.executemany(sql, [[r[c] for c in cols] for r in recs])
+
+
+def sacct_finished(start, end, timeout, accounts=""):
+    cmd = ["sacct", "-a", "--json", "-s", FINISHED_STATES]
+    if accounts:
+        if not ACCOUNTS_RE.match(accounts):
+            raise ValueError("invalid account list %r" % accounts)
+        cmd += ["-A", accounts]
+    cmd += [
+           "-S", time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(start)),
+           "-E", time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(end))]
+    return run_json(cmd, timeout).get("jobs", [])
+
+
+class SacctCollector(Collector):
+    """Counts jobs that finished since the exporter started.
+
+    Each run asks sacct (slurmdbd, not slurmctld) only for the window since
+    the previous run, with steps for real CPU / memory usage. The window ends
+    --sacct-delay seconds in the past ("late sync"): records that reach the
+    DB late are still caught, and queries are small and infrequent.
+    Aggregates go to Prometheus as counters / histograms; full per-job
+    records optionally go to SQLite (--job-db).
+    """
+    name = "sacct"
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.since = int(time.time()) - args.sacct_delay - args.sacct_lookback
+        self.counters = Metrics()
+        self.seen = {}  # job_id -> end time, to dedupe across overlapping windows
+        self.db = JobDB(args.job_db) if args.job_db else None
+
+    def fetch(self):
+        until = int(time.time()) - self.args.sacct_delay
+        start = self.since - self.args.sacct_overlap
+        jobs = sacct_finished(start, until, self.args.timeout, self.args.sacct_accounts)
+        for j in jobs:
+            j.pop("script", None)  # the full batch script: bulky and possibly sensitive
+        return {"jobs": jobs}, {"start": start, "until": until, "collected_at": time.time()}
+
+    def commit(self, meta):
+        self.since = meta["until"]
+
+    def process(self, data, meta):
+        start, until = meta["start"], meta["until"]
+        jobs = data.get("jobs", [])
+        c = self.counters
+        recs = []
+        for j in jobs:
+            r = summarize_job(j)
+            jid, end = r["job_id"], r["end"]
+            if not end or end < start or end > until or jid in self.seen:
+                continue
+            if self.db and self.db.has(jid):  # e.g. re-delivered after a restart
+                self.seen[jid] = end
+                continue
+            self.seen[jid] = end
+            recs.append(r)
+            part, state = r["partition"], r["state"]
+            pl = {"partition": part}
+            c.add("slurm_sacct_jobs_finished_total", 1, {"partition": part, "state": state},
+                  "Jobs finished since exporter start", "counter", inc=True)
+            c.add("slurm_sacct_cpu_alloc_seconds_total", r["elapsed_s"] * r["cpus"], pl,
+                  "Allocated CPU-seconds of finished jobs", "counter", inc=True)
+            c.add("slurm_sacct_cpu_used_seconds_total", round(r["cpu_used_s"], 3), pl,
+                  "Actually used CPU-seconds (user+sys) of finished jobs", "counter", inc=True)
+            c.add("slurm_sacct_gpu_alloc_seconds_total", r["elapsed_s"] * r["gpus"], pl,
+                  "Allocated GPU-seconds of finished jobs", "counter", inc=True)
+            c.add("slurm_sacct_disk_read_bytes_total", r["disk_read_bytes"], pl,
+                  "Disk bytes read by finished jobs", "counter", inc=True)
+            c.add("slurm_sacct_disk_write_bytes_total", r["disk_write_bytes"], pl,
+                  "Disk bytes written by finished jobs", "counter", inc=True)
+            if r["start"]:
+                c.observe("slurm_sacct_job_wait_seconds", r["wait_s"], WAIT_BUCKETS, pl,
+                          "Queue wait of finished jobs that started")
+            if r["elapsed_s"]:
+                c.observe("slurm_sacct_job_elapsed_seconds", r["elapsed_s"], ELAPSED_BUCKETS, pl,
+                          "Runtime of finished jobs")
+            if r["elapsed_s"] >= self.args.min_eff_runtime:
+                if r["cpu_eff"] is not None:
+                    c.observe("slurm_sacct_job_cpu_efficiency", r["cpu_eff"], EFF_BUCKETS, pl,
+                              "used CPU time / (elapsed * allocated CPUs)")
+                if r["mem_eff"] is not None:
+                    c.observe("slurm_sacct_job_mem_efficiency", r["mem_eff"], EFF_BUCKETS, pl,
+                              "MaxRSS / allocated memory per node")
+            if self.args.per_account:
+                al = {"account": r["account"]}
+                c.add("slurm_sacct_account_gpu_seconds_total", r["elapsed_s"] * r["gpus"], al,
+                      "Allocated GPU-seconds of finished jobs per account", "counter", inc=True)
+                c.add("slurm_sacct_account_cpu_seconds_total", r["elapsed_s"] * r["cpus"], al,
+                      "Allocated CPU-seconds of finished jobs per account", "counter", inc=True)
+            if self.args.per_user:
+                ul = {"user": r["user"]}
+                c.add("slurm_sacct_user_gpu_seconds_total", r["elapsed_s"] * r["gpus"], ul,
+                      "Allocated GPU-seconds of finished jobs per user", "counter", inc=True)
+            if self.args.user and r["user"] == self.args.user:
+                c.add("slurm_sacct_my_jobs_finished_total", 1, {"state": state},
+                      "Your own finished jobs", "counter", inc=True)
+        if self.db:
+            self.db.upsert(recs)
+        self.window_end = max(getattr(self, "window_end", 0) or 0, until)
+        cutoff = until - self.args.sacct_overlap - 3600
+        self.seen = {k: v for k, v in self.seen.items() if v >= cutoff}
+        return c.render()
+
+
+class SshareCollector(Collector):
+    """Fair-share: your own associations and every account with usage."""
+    name = "sshare"
+
+    def fetch(self):
+        return run_json(["sshare", "--json"], self.args.timeout), {"collected_at": time.time()}
+
+    def process(self, data, meta):
+        now = meta.get("collected_at") or time.time()
+        m = Metrics()
+        for s in (data.get("shares") or {}).get("shares", []):
+            typ = first(s.get("type"), "")
+            fs = num((s.get("fairshare") or {}).get("factor"), 0.0)
+            eff = num(s.get("effective_usage"), 0.0)
+            if typ == "USER" and s.get("name") == self.args.user:
+                l = {"account": s.get("parent", "")}
+                m.add("slurm_my_fairshare", fs, l, "Your fair-share factor per account (0..1, higher = more priority)")
+                m.add("slurm_my_share_effective_usage", eff, l, "Your effective usage per account")
+            elif typ == "ASSOCIATION" and (s.get("usage") or 0) > 0:
+                l = {"account": s.get("name", ""), "parent": s.get("parent", "")}
+                m.add("slurm_account_fairshare", fs, l, "Account fair-share factor")
+                m.add("slurm_account_share_effective_usage", eff, l, "Account effective (decayed) usage share")
+                m.add("slurm_account_share_raw_usage", s.get("usage") or 0, l, "Account raw (decayed) usage")
+        return m.render()
+
+
+class SdiagCollector(Collector):
+    name = "sdiag"
+    SKIP = {"req_time", "req_time_start"}
+
+    def fetch(self):
+        return run_json(["sdiag", "--json"], self.args.timeout), {"collected_at": time.time()}
+
+    def process(self, data, meta):
+        now = meta.get("collected_at") or time.time()
+        m = Metrics()
+        stats = data.get("statistics", {})
+        for k, v in stats.items():
+            if k in self.SKIP:
+                continue
+            v = num(v, None)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            m.add("slurm_sdiag_" + re.sub(r"[^a-zA-Z0-9_]", "_", k), v, None,
+                  "sdiag statistic %s" % k)
+        for r in stats.get("rpcs_by_message_type") or []:
+            l = {"type": r.get("message_type", "")}
+            m.add("slurm_rpc_count_total", r.get("count", 0), l, "slurmctld RPCs by message type (since sdiag reset)", "counter")
+            m.add("slurm_rpc_time_microseconds_total", r.get("total_time", 0), l, "Total time spent on RPCs by message type", "counter")
+            m.add("slurm_rpc_queued", r.get("queued", 0), l, "Queued RPCs by message type")
+        if self.args.per_user:
+            for r in stats.get("rpcs_by_user") or []:
+                l = {"user": r.get("user", "")}
+                m.add("slurm_rpc_user_count_total", r.get("count", 0), l, "slurmctld RPCs by user", "counter")
+                m.add("slurm_rpc_user_time_microseconds_total", r.get("total_time", 0), l, "slurmctld RPC time by user", "counter")
+        return m.render()
+
+
+COLLECTORS = {c.name: c for c in (SqueueCollector, NodesCollector, SacctCollector, SdiagCollector, SshareCollector)}
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+def render_all(collectors):
+    parts = []
+    self_m = Metrics()
+    for c in collectors:
+        with c.lock:
+            parts.append(c.text)
+            l = {"collector": c.name}
+            self_m.add("slurm_exporter_collector_up", c.ok, l, "1 if the last run of the collector succeeded")
+            self_m.add("slurm_exporter_collector_last_success_timestamp_seconds", round(c.last_success, 3), l, "Unix time of last successful run")
+            self_m.add("slurm_exporter_collector_duration_seconds", round(c.last_duration, 3), l, "Duration of the last run")
+            self_m.add("slurm_exporter_collector_errors_total", c.errors, l, "Failed runs", "counter")
+            if getattr(c, "window_end", None):
+                self_m.add("slurm_exporter_sacct_window_end_timestamp_seconds", c.window_end, None,
+                           "sacct data is complete up to this unix time (late sync)")
+    parts.append(self_m.render())
+    return "".join(parts)
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+
+
+def make_handler(collectors):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.split("?")[0] == "/metrics":
+                body = render_all(collectors).encode()
+                ctype = "text/plain; version=0.0.4; charset=utf-8"
+                code = 200
+            elif self.path == "/":
+                body = b'<html><body><a href="/metrics">/metrics</a></body></html>'
+                ctype, code = "text/html", 200
+            else:
+                body, ctype, code = b"not found\n", "text/plain", 404
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *a):
+            log.debug("%s %s", self.address_string(), fmt % a)
+
+    return Handler
+
+
+# --------------------------------------------------------------------------- #
+# settings: one layer for the exporter, the agent and the worker
+# --------------------------------------------------------------------------- #
+ENV_PREFIX = "SLURM_INGEST_"
+ACCOUNTS_RE = re.compile(r"^[A-Za-z0-9_.\-]+(,[A-Za-z0-9_.\-]+)*$")
+
+
+def positive_int(v):
+    n = int(v)
+    if n < 1:
+        raise ValueError("must be >= 1")
+    return n
+
+
+def non_negative_int(v):
+    n = int(v)
+    if n < 0:
+        raise ValueError("must be >= 0")
+    return n
+
+
+def env_name(flag):
+    return ENV_PREFIX + flag.lstrip("-").upper().replace("-", "_")
+
+
+def setting(p, flag, default, type=str, *, help=""):
+    """Add an option whose default can come from SLURM_INGEST_<NAME>.
+
+    Precedence: command line > environment > built-in default.
+    """
+    env = env_name(flag)
+    raw = os.environ.get(env)
+    if type is bool:
+        if raw is not None:
+            default = raw.strip().lower() in ("1", "true", "yes", "on")
+        p.add_argument(flag, action=argparse.BooleanOptionalAction, default=default,
+                       help="%s [env %s, default %s]" % (help, env, "on" if default else "off"))
+        return
+    if raw is not None:
+        try:
+            default = type(raw)
+        except ValueError as e:
+            p.error("%s=%r: %s" % (env, raw, e))
+    p.add_argument(flag, type=type, default=default, help="%s [env %s, default %r]" % (help, env, default))
+
+
+def add_fetch_args(p, collectors="squeue,nodes,sacct,sdiag,sshare"):
+    """Settings for running Slurm commands (agent, standalone exporter)."""
+    setting(p, "--collectors", collectors, help="comma-separated subset of: %s" % ",".join(COLLECTORS))
+    setting(p, "--squeue-interval", 20, positive_int, help="seconds between squeue runs (slurmctld)")
+    setting(p, "--nodes-interval", 60, positive_int, help="seconds between scontrol show nodes runs (slurmctld)")
+    setting(p, "--sdiag-interval", 60, positive_int, help="seconds between sdiag runs (slurmctld)")
+    setting(p, "--sshare-interval", 600, positive_int, help="seconds between sshare runs (slurmdbd)")
+    setting(p, "--sacct-interval", 600, positive_int, help="seconds between sacct runs (slurmdbd)")
+    setting(p, "--sacct-delay", 600, non_negative_int,
+            help="late sync: each sacct window ends this many seconds before now")
+    setting(p, "--sacct-overlap", 300, non_negative_int,
+            help="seconds each sacct window re-reads before the previous one; job_id dedupes")
+    setting(p, "--sacct-lookback", 600, non_negative_int,
+            help="seconds of history read by the first sacct window when there is no saved position")
+    setting(p, "--sacct-accounts", "",
+            help="only these Slurm accounts in sacct, comma-separated; empty = every account visible to you")
+    setting(p, "--timeout", 60, positive_int, help="seconds before a Slurm command is killed")
+
+
+def add_process_args(p, user=""):
+    """Settings for turning Slurm JSON into metrics (worker, standalone exporter)."""
+    setting(p, "--user", user, help="Slurm user whose own jobs get per-job metrics; empty = none")
+    setting(p, "--per-user", False, bool, help="per-user job metrics (one series set per user)")
+    setting(p, "--per-account", False, bool, help="per-account job metrics")
+    setting(p, "--per-node", False, bool, help="per-node metrics (about 8 series per node)")
+    setting(p, "--partitions", "", help="only these partitions in partition metrics, comma-separated; empty = all")
+    setting(p, "--min-eff-runtime", 300, non_negative_int,
+            help="seconds a job must run to enter the efficiency histograms")
+    setting(p, "--job-db", "", help="SQLite file with one row per finished job; empty = off")
+
+
+def finish_args(p, a):
+    """Validate and normalize settings shared by every entry point."""
+    names = [x.strip() for x in getattr(a, "collectors", "").split(",") if x.strip()]
+    unknown = [n for n in names if n not in COLLECTORS]
+    if unknown:
+        p.error("unknown collectors: %s" % ", ".join(unknown))
+    a.collector_names = names
+    accounts = getattr(a, "sacct_accounts", "")
+    if accounts and not ACCOUNTS_RE.match(accounts):
+        p.error("--sacct-accounts must be comma-separated account names, got %r" % accounts)
+    a.partitions = set(x for x in getattr(a, "partitions", "").split(",") if x)
+    return a
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    setting(p, "--listen", "127.0.0.1:9341", help="host:port for /metrics; keep it on loopback and tunnel to it")
+    add_fetch_args(p)
+    add_process_args(p, user=os.environ.get("USER", ""))
+    setting(p, "--backfill-days", 0, non_negative_int,
+            help="fill --job-db with the last N days of sacct history (one day per query), then exit")
+    setting(p, "--backfill-sleep", 2.0, float, help="seconds between backfill queries")
+    p.add_argument("--once", action="store_true", help="run every collector once, print metrics, exit")
+    p.add_argument("-v", "--verbose", action="store_true")
+    return finish_args(p, p.parse_args(argv))
+
+
+def backfill(args):
+    if not args.job_db:
+        sys.exit("--backfill-days needs --job-db")
+    db = JobDB(args.job_db)
+    end = int(time.time())
+    for d in range(args.backfill_days):
+        s, e = end - 86400, end
+        t0 = time.time()
+        recs = [summarize_job(j) for j in sacct_finished(s, e, max(args.timeout, 300), args.sacct_accounts)]
+        recs = [r for r in recs if r["end"] and s <= r["end"] <= e]
+        db.upsert(recs)
+        log.info("backfill day -%d: %d jobs (%.1fs)", d + 1, len(recs), time.time() - t0)
+        end = s
+        time.sleep(args.backfill_sleep)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    names = args.collector_names
+    if args.backfill_days:
+        backfill(args)
+        return
+    collectors = [COLLECTORS[n](args) for n in names]
+
+    if args.once:
+        for c in collectors:
+            c.run_once()
+        sys.stdout.write(render_all(collectors))
+        return
+
+    stop = threading.Event()
+    for c in collectors:
+        threading.Thread(target=c.loop, args=(stop,), name=c.name, daemon=True).start()
+
+    host, _, port = args.listen.rpartition(":")
+    srv = ThreadingHTTPServer((host or "0.0.0.0", int(port)), make_handler(collectors))
+    log.info("listening on http://%s/metrics (collectors: %s)", args.listen, ",".join(names))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+
+
+if __name__ == "__main__":
+    main()

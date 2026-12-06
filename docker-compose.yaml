@@ -28,11 +28,30 @@ services:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
       - '--path.rootfs=/rootfs'
+      # Byte counters come from network-exporter; this container only sees its own interfaces.
+      - '--no-collector.netdev'
       - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
     volumes:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /:/rootfs:ro
+    restart: unless-stopped
+
+  # Reads the host's interface counters without joining the host network.
+  network-exporter:
+    container_name: network-exporter
+    image: prom/node-exporter:v1.12.1
+    read_only: true
+    cap_drop:
+      - ALL
+    command:
+      - '--path.procfs=/hostnet'
+      - '--collector.disable-defaults'
+      - '--collector.netdev'
+      - '--no-collector.netdev.netlink'
+      - '--collector.netdev.device-exclude=^veth.*'
+    volumes:
+      - /proc/1/net/dev:/hostnet/net/dev:ro
     restart: unless-stopped
 
   process-exporter:
@@ -52,6 +71,26 @@ services:
       - ./process-exporter/config.yml:/etc/process-exporter/config.yml:ro
     restart: unless-stopped
 
+  # Receives Slurm data pushed by agents on cluster login nodes and exposes it as metrics.
+  # Route the reverse proxy to port 9342 (POST /slurm/ingest) only; Prometheus scrapes 9343.
+  slurm-worker:
+    container_name: slurm-worker
+    build: ./slurm-worker
+    image: slurm-worker:local
+    read_only: true
+    cap_drop:
+      - ALL
+    environment:
+      SLURM_INGEST_TOKEN: ${SLURM_WORKER_TOKEN:-}
+      SLURM_INGEST_PREFIX: /slurm
+      SLURM_INGEST_JOB_DB: /data/jobs.db
+      SLURM_INGEST_USER: ${SLURM_WORKER_USER:-}
+      SLURM_INGEST_PER_ACCOUNT: ${SLURM_WORKER_PER_ACCOUNT:-1}
+      SLURM_INGEST_PER_USER: ${SLURM_WORKER_PER_USER:-0}
+    volumes:
+      - slurm-worker-data:/data
+    restart: unless-stopped
+
   prometheus:
     container_name: prometheus
     image: prom/prometheus:v3.13.2
@@ -59,8 +98,6 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
       - '--storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-180d}'
-    ports:
-      - "9090:9090"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -75,8 +112,6 @@ services:
   grafana:
     container_name: grafana
     image: grafana/grafana:13.1.2
-    ports:
-      - "3000:3000"
     environment:
       - GF_DASHBOARDS_MIN_REFRESH_INTERVAL=1s
       - GF_ANALYTICS_REPORTING_ENABLED=false
@@ -107,3 +142,5 @@ volumes:
     name: prometheus-data
   grafana-storage:
     name: grafana-storage
+  slurm-worker-data:
+    name: slurm-worker-data

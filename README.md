@@ -6,13 +6,15 @@ A Docker Compose stack for host and process metrics, optional GPU and vLLM metri
 
 | Service | Endpoint | Description |
 | :--- | :--- | :--- |
-| **Prometheus** | `http://localhost:9090` | Time-series metrics database (scrapes every 1s) |
+| **Prometheus** | `http://localhost:9090` | Time-series metrics database (scrapes every 10s) |
 | **Grafana** | `http://localhost:3000` | Metrics visualization (credentials are configured in `.env`) |
 | **DCGM Exporter** (GPU mode only) | `http://dcgm-exporter:9400/metrics` (Compose network only) | NVIDIA GPU metrics exporter |
 | **Node Exporter** | `http://node-exporter:9100/metrics` (Compose network only) | Host hardware & OS metrics exporter (via `/proc`, `/sys`, `/` mounts) |
+| **network-exporter** | `http://network-exporter:9100/metrics` (Compose network only) | Host network interface counters (bandwidth, packets, errors, drops) |
 | **process-exporter** | `http://process-exporter:9256/metrics` (Compose network only) | Host process groups: CPU, memory, disk I/O, threads, and file descriptors |
 | **Loki** (logs enabled only) | `http://loki:3100` (Compose network only) | Local log storage; provisioned automatically in Grafana when enabled |
 | **Grafana Alloy** (logs enabled only) | Compose service only | Reads vLLM systemd journal entries and sends them to Loki |
+| **slurm-worker** | `http://slurm-worker:9343/metrics` (Compose network only); ingest on `9342` | Slurm queue, node, accounting, and scheduler metrics pushed from cluster login nodes |
 | **Storage initialization** | No endpoint; exits after setup | Prepares data directory ownership before storage services start |
 
 *Note: All services use the isolated Compose bridge network. Only Grafana and Prometheus publish ports, both on host loopback. Exporters, Loki, and Alloy are reachable only by other services in the Compose network.*
@@ -67,7 +69,7 @@ docker compose logs -f
 docker compose down
 ```
 
-This first prepares data storage automatically, then runs Node Exporter, process-exporter, Prometheus, and Grafana. Open Grafana's **Node Exporter Dashboard** for host metrics or **Process Monitoring** for process-group metrics. DCGM Exporter, its Prometheus scrape job, Loki, and Alloy are absent in this mode; no host journals are mounted or collected. GPU dashboards remain provisioned and show no current GPU data. vLLM metrics panels require a configured vLLM endpoint, and log panels require log collection to be enabled separately.
+This first prepares data storage automatically, then runs Node Exporter, network-exporter, process-exporter, Prometheus, and Grafana. Open Grafana's **Node Exporter Dashboard** for host metrics, **Network Bandwidth** for interface traffic, or **Process Monitoring** for process-group metrics. DCGM Exporter, its Prometheus scrape job, Loki, and Alloy are absent in this mode; no host journals are mounted or collected. GPU dashboards remain provisioned and show no current GPU data. vLLM metrics panels require a configured vLLM endpoint, and log panels require log collection to be enabled separately.
 
 ### With an NVIDIA GPU
 
@@ -124,7 +126,32 @@ docker compose ps
 # Prometheus targets: http://localhost:9090/targets
 ```
 
-The default configuration lists five services, including the one-shot `storage-init` service, which normally shows `Exited (0)` in `docker compose ps -a`. Four services remain running. GPU monitoring adds one (`dcgm-exporter`); log collection adds two (`loki` and `alloy`). On the Prometheus targets page, `node_exporter` and `process_exporter` should become healthy in every mode and `dcgm_exporter` should appear only in GPU mode. Grafana's Loki data source appears only when logs are enabled.
+The default configuration lists six services, including the one-shot `storage-init` service, which normally shows `Exited (0)` in `docker compose ps -a`. Five services remain running. GPU monitoring adds one (`dcgm-exporter`); log collection adds two (`loki` and `alloy`). On the Prometheus targets page, `node_exporter`, `network_exporter`, and `process_exporter` should become healthy in every mode and `dcgm_exporter` should appear only in GPU mode. Grafana's Loki data source appears only when logs are enabled.
+
+## Bandwidth monitoring
+
+`network-exporter` is included in every mode. It is a second Node Exporter instance running only the `netdev` collector against a read-only mount of the host's `/proc/1/net/dev`. Node Exporter on the bridge network would otherwise report its own container interfaces instead of the machine's. The service needs no host networking, added capabilities, or published port. `veth*` interfaces are excluded to limit the number of series. On Docker Desktop or OrbStack, the counters belong to the Docker Linux VM.
+
+Prometheus rewrites the `job` and `instance` labels of these metrics to those of Node Exporter, so the Node Exporter and vLLM dashboards also show host traffic. Scrape health is reported separately as `up{job="network_exporter"}`.
+
+For an existing deployment, start the new service and restart Prometheus to load the added scrape job:
+
+```bash
+docker compose up -d
+docker compose restart prometheus
+```
+
+Network data collected before this change is container traffic. Interfaces present in both the container and the host (always `lo`, and `eth0` on some hosts) show one artificial spike at the switch, when the counter jumps to the host's total since boot. On long-running hosts it can be hundreds of Gb/s on `lo`. The Network Bandwidth device list omits `lo`, but the Node Exporter dashboard includes it: ignore its network values for any range covering the switch.
+
+Open Grafana's **Network Bandwidth** dashboard and select an instance and devices. It shows receive/transmit throughput, link utilization, transferred volume, packets, errors, and drops. The **Device** list omits loopback, container, bridge, bond, VLAN, and tunnel interfaces so that totals do not count the same traffic twice. Link utilization uses the speed reported by the interface. Many virtual NICs report none; enter their bandwidth in **Link capacity (Gb/s)** to show utilization. The value is a fallback only, applies to every selected interface without a reported speed, and defaults to `0` (disabled). Change the default in `grafana/dashboards/network-bandwidth.json` to make it permanent.
+
+Verify collection in Prometheus with:
+
+```promql
+up{job="network_exporter"}
+rate(node_network_receive_bytes_total[1m]) * 8
+rate(node_network_transmit_bytes_total[1m]) * 8
+```
 
 ## Process monitoring
 
@@ -169,6 +196,43 @@ namedprocess_namegroup_memory_bytes{job="process_exporter",memtype="resident"}
 ```
 
 An `up` value of `1` confirms HTTP scraping. Also inspect `namedprocess_scrape_errors`, `namedprocess_scrape_procread_errors`, and `namedprocess_scrape_partial_errors`: restricted `/proc` access can leave some process fields unavailable even when the target is healthy.
+
+## Slurm monitoring
+
+Cluster login nodes usually accept no inbound connections, so Prometheus cannot scrape them. Instead, an agent on the login node runs `squeue`, `scontrol show nodes`, `sacct`, `sdiag`, and `sshare` as an ordinary user and pushes the JSON output (gzip, bearer token) to `slurm-worker`. The worker converts it into metrics, and Prometheus scrapes `slurm-worker:9343` on the Compose network like any other exporter. The agent lives with the exporter sources, outside this repository.
+
+```text
+login node agent --HTTPS POST /slurm/ingest--> Cloudflare Tunnel --> Traefik --> slurm-worker:9342
+                                                       Prometheus --GET /metrics--> slurm-worker:9343
+```
+
+- **Ingest route**: the worker has two listeners. Port `9342` accepts only `POST /slurm/ingest` (and `GET /healthz`); `/metrics` is served only on port `9343`. Route the reverse proxy (for example a Dokploy domain with path `/slurm/ingest` and a matching Cloudflare Tunnel public hostname) to port `9342` only, and never publish `9343`.
+- **Token**: set `SLURM_WORKER_TOKEN` (at least 32 characters) in `.env` and give the same value to the agent. It is the only credential: anyone holding it can write Slurm metrics and job records. Without it the worker starts, serves `/metrics`, and answers ingest with `503`.
+- **Data**: pushed data includes user names, accounts, job names, working directories, and submit lines of every job visible on the cluster (batch scripts are removed by the agent). Treat `/metrics` and the job database as internal.
+- **Accounting history**: one row per finished job (wait, runtime, allocated CPUs/GPUs, CPU and memory efficiency, disk I/O) is stored in SQLite in the `slurm-worker-data` volume at `/data/jobs.db`.
+- **Staleness**: queue and node snapshots older than 5 minutes are dropped instead of being shown as current. `sacct` metrics are counters and histograms; use `rate()` / `increase()`.
+
+For an existing deployment, build and start the new service and restart Prometheus to load the added scrape job:
+
+```bash
+docker compose up -d --build slurm-worker
+docker compose restart prometheus
+```
+
+Verify collection in Prometheus with:
+
+```promql
+up{job="slurm"}
+slurm_exporter_collector_up
+time() - slurm_worker_last_ingest_timestamp_seconds
+sum by (partition, state) (slurm_jobs)
+slurm_partition_gpus_alloc / slurm_partition_gpus_total
+histogram_quantile(0.9, sum by (le, partition) (rate(slurm_sacct_job_wait_seconds_bucket[6h])))
+```
+
+Open Grafana's **Slurm** dashboard and optionally narrow the **Partition** list. It shows pipeline health (worker scrape, collectors, time since the last push, `sacct` lag, rejected pushes, fair-share), the queue (running and pending jobs, pending reasons, longest wait), GPU and node allocation, finished jobs of the monitored accounts (outcomes, queue wait, CPU and memory efficiency, GPU-hours), and slurmctld scheduler statistics. **Cluster GPUs** counts each node once and ignores the partition filter; partitions can share nodes, so per-partition panels count a shared node in each of its partitions. **Longest pending wait** covers only jobs pending for `Priority` or `Resources`, measured from eligible time: held, dependency, and QOS- or account-limited jobs can wait indefinitely. Finished-job panels lag by the agent's `sacct` delay (10 minutes by default), and their counters restart from zero when `slurm-worker` restarts; `increase()` handles the reset. Per-account panels are empty when `SLURM_WORKER_PER_ACCOUNT=0`. **My fair-share** needs `SLURM_WORKER_USER` set to the Slurm user whose fair-share to show.
+
+Prometheus and Grafana read `prometheus/` and `grafana/` through bind mounts. A deployment tool that replaces the whole checkout instead of updating it in place, as Dokploy does, leaves running containers on the deleted files: new scrape jobs and dashboards appear only once those containers are recreated. Recreate them after such a deploy, or add `--force-recreate` to the tool's compose command.
 
 ## vLLM and systemd logs
 
@@ -276,6 +340,7 @@ Every image in `docker-compose.yaml`, `docker-compose.gpu.yaml`, and `docker-com
 | :--- | :--- |
 | DCGM Exporter | `nvcr.io/nvidia/k8s/dcgm-exporter:2.1.4-2.3.1-ubuntu20.04` |
 | Node Exporter | `prom/node-exporter:v1.12.1` |
+| network-exporter | `prom/node-exporter:v1.12.1` |
 | process-exporter | `ncabatoff/process-exporter:0.8.7` |
 | Prometheus | `prom/prometheus:v3.13.2` |
 | Storage initialization | `prom/prometheus:v3.13.2` (shell entrypoint) |
@@ -361,6 +426,10 @@ monitoring/
 │   └── init-storage.sh
 ├── process-exporter/
 │   └── config.yml
+├── slurm-worker/
+│   ├── Dockerfile
+│   ├── slurm_exporter.py
+│   └── worker.py
 └── prometheus/
     ├── prometheus.yml
     ├── gpu.yml
