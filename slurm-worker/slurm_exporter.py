@@ -11,12 +11,13 @@ Collectors:
   nodes   - node states, per-node and per-partition CPU / memory / GPU usage
   sacct   - finished-job counters (count, wait, runtime, CPU/GPU-seconds)
   sdiag   - slurmctld scheduler and RPC statistics
-  sshare  - fair-share factors (yours, and accounts with usage)
+  sshare  - fair-share: your factor; LevelFS and shares of accounts with usage
 """
 
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -46,6 +47,16 @@ def num(v, default=0):
     if v is None:
         return default
     return v
+
+
+def finite(v):
+    """A Slurm JSON number as a float, or None when unset, infinite or not a number."""
+    v = num(v, None)
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
 
 
 NO_VAL = 0xFFFFFFF0  # Slurm's NO_VAL / INFINITE sentinels sit at the top of uint32
@@ -632,8 +643,16 @@ class SshareCollector(Collector):
                 m.add("slurm_my_fairshare", fs, l, "Your fair-share factor per account (0..1, higher = more priority)")
                 m.add("slurm_my_share_effective_usage", eff, l, "Your effective usage per account")
             elif typ == "ASSOCIATION" and (s.get("usage") or 0) > 0:
+                # Slurm computes FairShare (factor) only for USER rows; on an account row it is
+                # always 0. The account-level value is LevelFS = NormShares / EffectvUsage.
                 l = {"account": s.get("name", ""), "parent": s.get("parent", "")}
-                m.add("slurm_account_fairshare", fs, l, "Account fair-share factor")
+                level = finite((s.get("fairshare") or {}).get("level"))
+                if level is not None:  # infinite (no effective usage) or unset: no sample
+                    m.add("slurm_account_fairshare_level", level, l,
+                          "Account LevelFS (NormShares / EffectvUsage): >1 under-served, <1 over-served")
+                norm = finite(s.get("shares_normalized"))
+                if norm is not None:
+                    m.add("slurm_account_share_normalized", norm, l, "Account normalized shares (NormShares)")
                 m.add("slurm_account_share_effective_usage", eff, l, "Account effective (decayed) usage share")
                 m.add("slurm_account_share_raw_usage", s.get("usage") or 0, l, "Account raw (decayed) usage")
         return m.render()

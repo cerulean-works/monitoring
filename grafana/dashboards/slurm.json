@@ -870,7 +870,7 @@
       "id": 14,
       "type": "stat",
       "title": "Account fair-share",
-      "description": "sshare FairShare of the account, 0..1. Higher means higher priority. Ignores the Partition filter.",
+      "description": "sshare LevelFS of the account: NormShares / EffectvUsage. Above 1 (green) the account has used less than its share and its users gain priority; below 1 (amber) it has used more. Slurm does not compute FairShare for accounts, only for users. No data when the account has no recent usage (LevelFS is infinite). Ignores the Partition filter.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -891,13 +891,17 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "text",
+                "color": "#d28e05",
                 "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
               }
             ]
           },
           "mappings": [],
-          "decimals": 3
+          "decimals": 4
         },
         "overrides": []
       },
@@ -923,7 +927,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(slurm_account_fairshare{account=\"$account\"})",
+          "expr": "max(slurm_account_fairshare_level{account=\"$account\"})",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
