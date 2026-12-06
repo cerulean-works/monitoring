@@ -73,7 +73,8 @@ services:
 
   # Receives Slurm data pushed by agents on cluster login nodes and exposes it as metrics.
   # Route the reverse proxy to port 9342 (POST /slurm/ingest) only; Prometheus scrapes 9343.
-  # 9343 also serves GET /snapshot/squeue to internal readers holding SLURM_WORKER_SNAPSHOT_TOKEN.
+  # 9343 also serves GET /snapshot/<kind> (squeue, sinfo, qos, wallet) to internal readers holding
+  # SLURM_WORKER_SNAPSHOT_TOKEN.
   slurm-worker:
     container_name: slurm-worker
     build: ./slurm-worker

@@ -4,13 +4,14 @@
 Receives raw Slurm JSON from agent.py (POST /ingest, gzip, bearer token),
 turns it into Prometheus metrics with the same code the standalone exporter
 uses, keeps one row per finished job in SQLite, and serves GET /metrics for
-Prometheus. With a snapshot token it also keeps the latest squeue payload as
-pushed and serves it to internal readers (GET /snapshot/squeue).
+Prometheus. With a snapshot token it also keeps the latest squeue, sinfo, qos
+and wallet payloads as pushed and serves them to internal readers
+(GET /snapshot/<kind>).
 
 Listeners (separate ports, so a reverse proxy can only ever reach ingest):
   --listen          POST <prefix>/ingest from agents (bearer token), GET /healthz
   --metrics-listen  GET /metrics for Prometheus, GET /healthz,
-                    GET /snapshot/squeue (snapshot token); internal network only
+                    GET /snapshot/<kind> (snapshot token); internal network only
 """
 
 import argparse
@@ -33,7 +34,7 @@ log = logging.getLogger("slurm_worker")
 MAX_BODY = 64 * 1048576          # compressed
 MAX_INFLATED = 1024 * 1048576    # decompressed (sshare is ~18 MB, squeue ~8 MB)
 MAX_INTERVAL = 86400             # cap on the push interval an agent may announce
-SNAPSHOT_KINDS = ("squeue",)     # kinds whose latest raw payload is kept for GET /snapshot/<kind>
+SNAPSHOT_KINDS = ("squeue", "sinfo", "qos", "wallet")  # kept for GET /snapshot/<kind>; others 404
 
 
 class State:
@@ -268,8 +269,8 @@ def parse_args(argv=None):
     se.setting(p, "--metrics-listen", "0.0.0.0:9343", help="metrics listener (GET /metrics); internal network only")
     se.setting(p, "--token-file", "", help="file with the shared bearer token; else env %sTOKEN" % se.ENV_PREFIX)
     se.setting(p, "--snapshot-token-file", "",
-               help="file with the bearer token for GET /snapshot/squeue on the metrics listener; "
-               "else env %sSNAPSHOT_TOKEN; empty = route disabled" % se.ENV_PREFIX)
+               help="file with the bearer token for GET /snapshot/<kind> (%s) on the metrics listener; "
+               "else env %sSNAPSHOT_TOKEN; empty = route disabled" % (",".join(SNAPSHOT_KINDS), se.ENV_PREFIX))
     se.setting(p, "--prefix", "/slurm", help="path prefix the reverse proxy forwards")
     se.setting(p, "--stale-after", 300, se.positive_int, help="seconds before an unrefreshed snapshot is dropped; "
                "at least twice the push interval the agent announces")

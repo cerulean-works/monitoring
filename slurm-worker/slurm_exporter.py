@@ -12,6 +12,11 @@ Collectors:
   sacct   - finished-job counters (count, wait, runtime, CPU/GPU-seconds)
   sdiag   - slurmctld scheduler and RPC statistics
   sshare  - fair-share: your factor; LevelFS and shares of accounts with usage
+
+Raw text kinds for the agent -> worker -> Canopy path (no metrics, not in the default set):
+  sinfo   - Canopy's partition summary
+  qos     - sacctmgr show qos / show assoc (--qos-accounts), scontrol show partition
+  wallet  - NCHC's `wallet <project>` (--wallet-project)
 """
 
 import argparse
@@ -690,7 +695,163 @@ class SdiagCollector(Collector):
         return m.render()
 
 
-COLLECTORS = {c.name: c for c in (SqueueCollector, NodesCollector, SacctCollector, SdiagCollector, SshareCollector)}
+# --------------------------------------------------------------------------- #
+# raw text snapshots (sinfo, qos, wallet): agent -> worker -> GET /snapshot/<kind>
+#
+# No metrics: the worker keeps the newest payload for an internal reader (Canopy), which parses
+# it with its own parsers. Each command is the exact read-only command Canopy would otherwise
+# send over SSH (same format strings, same fallback), recorded under that command string, so the
+# reader answers its own command lookups from the snapshot. Values are validated and passed as
+# argv, never through a shell.
+# --------------------------------------------------------------------------- #
+SINFO_FORMAT = "@@SIP@@%P#|#%a#|#%l#|#%F"
+QOS_FIELDS = ("Name", "Priority", "MaxWall", "GrpTRES", "MaxTRESPJ", "MaxTRESPU", "MaxTRESPA",
+              "MaxJobsPU", "MaxJobsPA", "MaxSubmitJobsPU", "MaxSubmitJobsPA", "Flags")
+QOS_BASIC_FIELDS = tuple(f for f in QOS_FIELDS if not f.endswith("PA"))  # older Slurm lacks *PA
+ASSOC_FIELDS = ("Cluster", "Account", "User", "Partition", "ParentName", "QOS", "DefaultQOS")
+SLURM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")   # an account or Slurm cluster name
+PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")        # a `wallet` project code
+UNSUPPORTED_FIELD_RE = re.compile(r"unknown field|invalid field|unknown format|bad format|not a valid", re.I)
+MAX_STDERR = 2000
+MAX_COMMANDS = 8
+
+
+class Command:
+    """One read-only command: what it is called in the snapshot, and how it runs (argv, no shell)."""
+
+    def __init__(self, display, argv, env=None):
+        self.display, self.argv, self.env = display, argv, env or {}
+
+
+def sinfo_command():
+    return Command("env SLURM_TIME_FORMAT=standard sinfo --all --noheader --format='%s'" % SINFO_FORMAT,
+                   ["sinfo", "--all", "--noheader", "--format=" + SINFO_FORMAT],
+                   {"SLURM_TIME_FORMAT": "standard"})
+
+
+def qos_command(fields=QOS_FIELDS):
+    argv = ["sacctmgr", "--readonly", "--noheader", "--parsable2", "show", "qos", "format=" + ",".join(fields)]
+    return Command(" ".join(argv), argv)
+
+
+def partition_command():
+    argv = ["scontrol", "--all", "--oneliner", "show", "partition"]
+    return Command(" ".join(argv), argv)
+
+
+def assoc_command(accounts, slurm_cluster=""):
+    if not accounts or not all(SLURM_NAME_RE.match(a) for a in accounts):
+        raise ValueError("invalid account list")
+    if slurm_cluster and not SLURM_NAME_RE.match(slurm_cluster):
+        raise ValueError("invalid Slurm cluster name")
+    # Slurm stores account names in lowercase; matching is case-insensitive.
+    where = (["cluster=" + slurm_cluster.lower()] if slurm_cluster else []) + \
+        ["account=" + ",".join(a.lower() for a in accounts)]
+    argv = ["sacctmgr", "--readonly", "--noheader", "--parsable2", "show", "assoc", "where"] + where + \
+        ["format=" + ",".join(ASSOC_FIELDS)]
+    return Command(" ".join(argv), argv)
+
+
+def wallet_command(project):
+    if not PROJECT_RE.match(project or ""):
+        raise ValueError("invalid wallet project code")
+    return Command("wallet " + project, ["wallet", project])
+
+
+def run_text(cmd, timeout):
+    """Run cmd; its output and exit status as a snapshot entry. Raises on timeout or a missing binary."""
+    t0 = time.time()
+    env = dict(os.environ, **cmd.env) if cmd.env else None
+    p = subprocess.run(cmd.argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True, timeout=timeout, env=env)
+    log.debug("%s took %.2fs", cmd.argv[0], time.time() - t0)
+    return {"command": cmd.display, "exit": p.returncode, "stdout": p.stdout,
+            "stderr": p.stderr.strip()[:MAX_STDERR]}
+
+
+def run_required(cmd, timeout):
+    e = run_text(cmd, timeout)
+    if e["exit"] != 0:
+        raise RuntimeError("%s exited %d: %s" % (cmd.argv[0], e["exit"], e["stderr"][:300]))
+    return e
+
+
+def run_optional(cmd, timeout):
+    """A part the reader may do without: a failure is recorded in the snapshot, not raised."""
+    try:
+        return run_text(cmd, timeout)
+    except subprocess.TimeoutExpired:
+        return {"command": cmd.display, "exit": -1, "stdout": "", "stderr": "timed out after %ds" % timeout}
+    except OSError as e:
+        return {"command": cmd.display, "exit": -1, "stdout": "", "stderr": type(e).__name__}
+
+
+def check_commands(data):
+    """Reject a text snapshot that is not a short list of well-formed command entries."""
+    cmds = data.get("commands") if isinstance(data, dict) else None
+    if not isinstance(cmds, list) or not 0 < len(cmds) <= MAX_COMMANDS:
+        raise ValueError("commands must be a non-empty list of at most %d entries" % MAX_COMMANDS)
+    for c in cmds:
+        if not (isinstance(c, dict) and isinstance(c.get("command"), str)
+                and isinstance(c.get("stdout"), str) and isinstance(c.get("stderr"), str)
+                and isinstance(c.get("exit"), int) and not isinstance(c.get("exit"), bool)):
+            raise ValueError("malformed command entry")
+
+
+class TextCollector(Collector):
+    """Raw command output for an internal reader; the worker only validates and keeps it."""
+
+    def process(self, data, meta):
+        check_commands(data)
+        return ""
+
+
+class SinfoCollector(TextCollector):
+    name = "sinfo"
+
+    def fetch(self):
+        e = run_required(sinfo_command(), self.args.timeout)
+        return {"commands": [e]}, {"collected_at": time.time()}
+
+
+class QosCollector(TextCollector):
+    """QoS definitions (required), partition QoS restrictions and the configured accounts' associations."""
+    name = "qos"
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.fields = QOS_FIELDS
+        self.unsupported = None  # the rejected full-field run, kept so a reader falls back the same way
+
+    def fetch(self):
+        t = self.args.timeout
+        e = run_text(qos_command(self.fields), t)
+        if e["exit"] != 0 and self.fields == QOS_FIELDS and UNSUPPORTED_FIELD_RE.search(e["stderr"]):
+            self.unsupported, self.fields = e, QOS_BASIC_FIELDS
+            e = run_text(qos_command(self.fields), t)
+        if e["exit"] != 0:
+            raise RuntimeError("sacctmgr show qos exited %d: %s" % (e["exit"], e["stderr"][:300]))
+        cmds = ([self.unsupported] if self.unsupported else []) + [e, run_optional(partition_command(), t)]
+        accounts = getattr(self.args, "qos_accounts", None) or []
+        if accounts:
+            cmds.append(run_optional(assoc_command(accounts, getattr(self.args, "qos_slurm_cluster", "")), t))
+        return {"commands": cmds}, {"collected_at": time.time()}
+
+
+class WalletCollector(TextCollector):
+    """NCHC's `wallet <project>`: one project's SU balance."""
+    name = "wallet"
+
+    def fetch(self):
+        project = getattr(self.args, "wallet_project", "")
+        if not project:
+            raise ValueError("no --wallet-project set")
+        e = run_required(wallet_command(project), self.args.timeout)
+        return {"commands": [e]}, {"collected_at": time.time()}
+
+
+COLLECTORS = {c.name: c for c in (SqueueCollector, NodesCollector, SacctCollector, SdiagCollector, SshareCollector,
+                                  SinfoCollector, QosCollector, WalletCollector)}
 
 
 # --------------------------------------------------------------------------- #
@@ -804,6 +965,16 @@ def add_fetch_args(p, collectors="squeue,nodes,sacct,sdiag,sshare"):
             help="seconds of history read by the first sacct window when there is no saved position")
     setting(p, "--sacct-accounts", "",
             help="only these Slurm accounts in sacct, comma-separated; empty = every account visible to you")
+    setting(p, "--sinfo-interval", 20, positive_int,
+            help="seconds between sinfo runs (slurmctld); at most Canopy's sinfo interval")
+    setting(p, "--qos-interval", 3600, positive_int,
+            help="seconds between QoS snapshots (sacctmgr show qos/assoc: slurmdbd; scontrol: slurmctld)")
+    setting(p, "--qos-accounts", "",
+            help="accounts whose associations the qos snapshot includes, comma-separated; empty = none")
+    setting(p, "--qos-slurm-cluster", "",
+            help="Slurm ClusterName that filters those associations; empty = no filter")
+    setting(p, "--wallet-interval", 600, positive_int, help="seconds between `wallet <project>` runs")
+    setting(p, "--wallet-project", "", help="NCHC project code for the wallet kind; empty = wallet off")
     setting(p, "--timeout", 60, positive_int, help="seconds before a Slurm command is killed")
 
 
@@ -836,6 +1007,17 @@ def finish_args(p, a):
     if focus and not ACCOUNTS_RE.match(focus):
         p.error("--focus-accounts must be comma-separated account names, got %r" % focus)
     a.focus_accounts = set(x.lower() for x in focus.split(",") if x)  # Slurm stores accounts lowercase
+    qos_accounts = [x.strip() for x in (getattr(a, "qos_accounts", "") or "").split(",") if x.strip()]
+    bad = [x for x in qos_accounts if not SLURM_NAME_RE.match(x)]
+    if bad:
+        p.error("--qos-accounts must be comma-separated account names, got %r" % bad[0])
+    a.qos_accounts = qos_accounts
+    cluster = getattr(a, "qos_slurm_cluster", "") or ""
+    if cluster and not SLURM_NAME_RE.match(cluster):
+        p.error("--qos-slurm-cluster must be a Slurm cluster name, got %r" % cluster)
+    project = getattr(a, "wallet_project", "") or ""
+    if project and not PROJECT_RE.match(project):
+        p.error("--wallet-project must be a project code (letters, digits, _ and -), got %r" % project)
     return a
 
 
