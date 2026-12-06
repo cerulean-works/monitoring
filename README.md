@@ -14,6 +14,7 @@ A Docker Compose stack for host and process metrics, optional GPU and vLLM metri
 | **process-exporter** | `http://process-exporter:9256/metrics` (Compose network only) | Host process groups: CPU, memory, disk I/O, threads, and file descriptors |
 | **Loki** (logs enabled only) | `http://loki:3100` (Compose network only) | Local log storage; provisioned automatically in Grafana when enabled |
 | **Grafana Alloy** (logs enabled only) | Compose service only | Reads vLLM systemd journal entries and sends them to Loki |
+| **slurm-worker** | `http://slurm-worker:9343/metrics` (Compose network only); ingest on `9342` | Slurm queue, node, accounting, and scheduler metrics pushed from cluster login nodes |
 | **Storage initialization** | No endpoint; exits after setup | Prepares data directory ownership before storage services start |
 
 *Note: All services use the isolated Compose bridge network. Only Grafana and Prometheus publish ports, both on host loopback. Exporters, Loki, and Alloy are reachable only by other services in the Compose network.*
@@ -195,6 +196,39 @@ namedprocess_namegroup_memory_bytes{job="process_exporter",memtype="resident"}
 ```
 
 An `up` value of `1` confirms HTTP scraping. Also inspect `namedprocess_scrape_errors`, `namedprocess_scrape_procread_errors`, and `namedprocess_scrape_partial_errors`: restricted `/proc` access can leave some process fields unavailable even when the target is healthy.
+
+## Slurm monitoring
+
+Cluster login nodes usually accept no inbound connections, so Prometheus cannot scrape them. Instead, an agent on the login node runs `squeue`, `scontrol show nodes`, `sacct`, `sdiag`, and `sshare` as an ordinary user and pushes the JSON output (gzip, bearer token) to `slurm-worker`. The worker converts it into metrics, and Prometheus scrapes `slurm-worker:9343` on the Compose network like any other exporter. The agent lives with the exporter sources, outside this repository.
+
+```text
+login node agent --HTTPS POST /slurm/ingest--> Cloudflare Tunnel --> Traefik --> slurm-worker:9342
+                                                       Prometheus --GET /metrics--> slurm-worker:9343
+```
+
+- **Ingest route**: the worker has two listeners. Port `9342` accepts only `POST /slurm/ingest` (and `GET /healthz`); `/metrics` is served only on port `9343`. Route the reverse proxy (for example a Dokploy domain with path `/slurm/ingest` and a matching Cloudflare Tunnel public hostname) to port `9342` only, and never publish `9343`.
+- **Token**: set `SLURM_WORKER_TOKEN` (at least 32 characters) in `.env` and give the same value to the agent. It is the only credential: anyone holding it can write Slurm metrics and job records. Without it the worker starts, serves `/metrics`, and answers ingest with `503`.
+- **Data**: pushed data includes user names, accounts, job names, working directories, and submit lines of every job visible on the cluster (batch scripts are removed by the agent). Treat `/metrics` and the job database as internal.
+- **Accounting history**: one row per finished job (wait, runtime, allocated CPUs/GPUs, CPU and memory efficiency, disk I/O) is stored in SQLite in the `slurm-worker-data` volume at `/data/jobs.db`.
+- **Staleness**: queue and node snapshots older than 5 minutes are dropped instead of being shown as current. `sacct` metrics are counters and histograms; use `rate()` / `increase()`.
+
+For an existing deployment, build and start the new service and restart Prometheus to load the added scrape job:
+
+```bash
+docker compose up -d --build slurm-worker
+docker compose restart prometheus
+```
+
+Verify collection in Prometheus with:
+
+```promql
+up{job="slurm"}
+slurm_exporter_collector_up
+time() - slurm_worker_last_ingest_timestamp_seconds
+sum by (partition, state) (slurm_jobs)
+slurm_partition_gpus_alloc / slurm_partition_gpus_total
+histogram_quantile(0.9, sum by (le, partition) (rate(slurm_sacct_job_wait_seconds_bucket[6h])))
+```
 
 ## vLLM and systemd logs
 
@@ -388,6 +422,10 @@ monitoring/
 │   └── init-storage.sh
 ├── process-exporter/
 │   └── config.yml
+├── slurm-worker/
+│   ├── Dockerfile
+│   ├── slurm_exporter.py
+│   └── worker.py
 └── prometheus/
     ├── prometheus.yml
     ├── gpu.yml

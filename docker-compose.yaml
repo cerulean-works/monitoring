@@ -71,6 +71,26 @@ services:
       - ./process-exporter/config.yml:/etc/process-exporter/config.yml:ro
     restart: unless-stopped
 
+  # Receives Slurm data pushed by agents on cluster login nodes and exposes it as metrics.
+  # Route the reverse proxy to port 9342 (POST /slurm/ingest) only; Prometheus scrapes 9343.
+  slurm-worker:
+    container_name: slurm-worker
+    build: ./slurm-worker
+    image: slurm-worker:local
+    read_only: true
+    cap_drop:
+      - ALL
+    environment:
+      SLURM_INGEST_TOKEN: ${SLURM_WORKER_TOKEN:-}
+      SLURM_INGEST_PREFIX: /slurm
+      SLURM_INGEST_JOB_DB: /data/jobs.db
+      SLURM_INGEST_USER: ${SLURM_WORKER_USER:-}
+      SLURM_INGEST_PER_ACCOUNT: ${SLURM_WORKER_PER_ACCOUNT:-1}
+      SLURM_INGEST_PER_USER: ${SLURM_WORKER_PER_USER:-0}
+    volumes:
+      - slurm-worker-data:/data
+    restart: unless-stopped
+
   prometheus:
     container_name: prometheus
     image: prom/prometheus:v3.13.2
@@ -122,3 +142,5 @@ volumes:
     name: prometheus-data
   grafana-storage:
     name: grafana-storage
+  slurm-worker-data:
+    name: slurm-worker-data
