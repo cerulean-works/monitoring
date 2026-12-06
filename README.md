@@ -204,10 +204,12 @@ Cluster login nodes usually accept no inbound connections, so Prometheus cannot 
 ```text
 login node agent --HTTPS POST /slurm/ingest--> Cloudflare Tunnel --> Traefik --> slurm-worker:9342
                                                        Prometheus --GET /metrics--> slurm-worker:9343
+                                        internal reader --GET /snapshot/squeue--> slurm-worker:9343
 ```
 
 - **Ingest route**: the worker has two listeners. Port `9342` accepts only `POST /slurm/ingest` (and `GET /healthz`); `/metrics` is served only on port `9343`. Route the reverse proxy (for example a Dokploy domain with path `/slurm/ingest` and a matching Cloudflare Tunnel public hostname) to port `9342` only, and never publish `9343`.
 - **Token**: set `SLURM_WORKER_TOKEN` (at least 32 characters) in `.env` and give the same value to the agent. It is the only credential: anyone holding it can write Slurm metrics and job records. Without it the worker starts, serves `/metrics`, and answers ingest with `503`.
+- **squeue snapshot**: with `SLURM_WORKER_SNAPSHOT_TOKEN` set (at least 32 characters, different from `SLURM_WORKER_TOKEN`), port `9343` also serves `GET /snapshot/squeue`: the newest squeue payload exactly as the agent pushed it, with `X-Snapshot-Collected-At`, `X-Snapshot-Age-Seconds` and `X-Snapshot-Stale-After-Seconds` headers. It needs `Authorization: Bearer <snapshot token>` (`401` otherwise) and answers `503` when the route is disabled, no snapshot has arrived, or the snapshot is stale (same rule as `/metrics`). The ingest token cannot read it and the snapshot token cannot write. Any container on a network the worker shares (for example `dokploy-network`, which Traefik and other apps also join) can reach port `9343`, so the token, not the network, is the access control. The snapshot holds the same job data as squeue; treat it as internal. Canopy reads it as `http://slurm-worker:9343` with `transport: worker`.
 - **Data**: pushed data includes user names, accounts, job names, working directories, and submit lines of every job visible on the cluster (batch scripts are removed by the agent). Treat `/metrics` and the job database as internal.
 - **Accounting history**: one row per finished job (wait, runtime, allocated CPUs/GPUs, CPU and memory efficiency, disk I/O) is stored in SQLite in the `slurm-worker-data` volume at `/data/jobs.db`.
 - **Staleness**: queue and node snapshots older than 5 minutes are dropped instead of being shown as current. `sacct` metrics are counters and histograms; use `rate()` / `increase()`.
