@@ -50,6 +50,12 @@ scrape_configs:
       - targets:
           - "grafana:3000"
 
+  - job_name: "slurm"
+    scrape_interval: 20s
+    static_configs:
+      - targets:
+          - "slurm-worker:9343"
+
   - job_name: 'vllm'
     metrics_path: '/metrics'
     file_sd_configs:
