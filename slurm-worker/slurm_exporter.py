@@ -213,11 +213,26 @@ class Collector:
 SCHEDULER_REASONS = {"Priority", "Resources", "None"}
 
 
+def scheduler_wait(j, now):
+    """Seconds since eligible time if the job waits for its turn or resources, else None."""
+    if j.get("state_reason", "") not in SCHEDULER_REASONS:
+        return None
+    since = ts(num(j.get("eligible_time"))) or ts(num(j.get("submit_time")))
+    return round(max(now - since, 0)) if since else None
+
+
+def keep_max(m, name, labels, value, help):
+    """Gauge holding the largest value seen; a None value still creates the series at 0."""
+    fam = m._families.setdefault(name, ["gauge", help, {}])[2]
+    k = tuple(sorted(labels.items()))
+    fam[k] = max(fam.get(k, 0), value or 0)
+
+
 class SqueueCollector(Collector):
     name = "squeue"
 
     def fetch(self):
-        return run_json(["squeue", "--json"], self.args.timeout), {"collected_at": time.time()}
+        return run_json(["squeue", "--all", "--json"], self.args.timeout), {"collected_at": time.time()}
 
     def process(self, data, meta):
         now = meta.get("collected_at") or time.time()
@@ -249,15 +264,9 @@ class SqueueCollector(Collector):
                 m.add("slurm_jobs_pending_reason", 1,
                       {"partition": part, "reason": j.get("state_reason", "")},
                       "Pending jobs by reason", inc=True)
-                fam = m._families.setdefault("slurm_jobs_pending_wait_seconds_max", [
-                    "gauge", "Longest current wait since eligible time of pending jobs whose reason "
-                    "is Priority or Resources", {}])[2]
-                k = (("partition", part),)
-                fam.setdefault(k, 0)
-                if j.get("state_reason", "") in SCHEDULER_REASONS:
-                    since = ts(num(j.get("eligible_time"))) or ts(num(j.get("submit_time")))
-                    if since:
-                        fam[k] = max(fam[k], round(max(now - since, 0)))
+                keep_max(m, "slurm_jobs_pending_wait_seconds_max", {"partition": part}, scheduler_wait(j, now),
+                         "Longest current wait since eligible time of pending jobs whose reason "
+                         "is Priority or Resources")
 
             if self.args.per_account:
                 lbl = {"account": j.get("account", ""), "state": state}
@@ -269,6 +278,22 @@ class SqueueCollector(Collector):
                 m.add("slurm_user_jobs", 1, lbl, "Jobs per user", inc=True)
                 m.add("slurm_user_gpus", gpus, lbl, "GPUs per user", inc=True)
                 m.add("slurm_user_cpus", cpus, lbl, "CPUs per user", inc=True)
+
+            acct = (j.get("account") or "").lower()
+            if acct in self.args.focus_accounts:
+                fl = {"account": acct, "partition": part, "state": state}
+                m.add("slurm_focus_jobs", 1, fl, "Jobs of focus accounts", inc=True)
+                m.add("slurm_focus_gpus", gpus, fl, "GPUs of focus-account jobs (allocated or requested)", inc=True)
+                m.add("slurm_focus_cpus", cpus, fl, "CPUs of focus-account jobs (allocated or requested)", inc=True)
+                ul = {"account": acct, "user": j.get("user_name", ""), "state": state}
+                m.add("slurm_focus_user_jobs", 1, ul, "Jobs of focus accounts per user", inc=True)
+                m.add("slurm_focus_user_gpus", gpus, ul, "GPUs of focus-account jobs per user", inc=True)
+                if state == "PENDING":
+                    m.add("slurm_focus_pending_reason", 1, {"account": acct, "reason": j.get("state_reason", "")},
+                          "Pending focus-account jobs by reason", inc=True)
+                    keep_max(m, "slurm_focus_pending_wait_seconds_max", {"account": acct}, scheduler_wait(j, now),
+                             "Longest current wait since eligible time of focus-account jobs pending "
+                             "for Priority or Resources")
 
             # Your own jobs: per-job series are fine because cardinality is small.
             if me and j.get("user_name") == me:
@@ -303,7 +328,7 @@ class NodesCollector(Collector):
     name = "nodes"
 
     def fetch(self):
-        return run_json(["scontrol", "show", "nodes", "--json"], self.args.timeout), {"collected_at": time.time()}
+        return run_json(["scontrol", "--all", "show", "nodes", "--json"], self.args.timeout), {"collected_at": time.time()}
 
     def process(self, data, meta):
         now = meta.get("collected_at") or time.time()
@@ -570,6 +595,13 @@ class SacctCollector(Collector):
                 ul = {"user": r["user"]}
                 c.add("slurm_sacct_user_gpu_seconds_total", r["elapsed_s"] * r["gpus"], ul,
                       "Allocated GPU-seconds of finished jobs per user", "counter", inc=True)
+            acct = (r["account"] or "").lower()
+            if acct in self.args.focus_accounts:
+                c.add("slurm_sacct_focus_jobs_finished_total", 1, {"account": acct, "state": state},
+                      "Finished jobs of focus accounts", "counter", inc=True)
+                c.add("slurm_sacct_focus_user_gpu_seconds_total", r["elapsed_s"] * r["gpus"],
+                      {"account": acct, "user": r["user"]},
+                      "Allocated GPU-seconds of finished focus-account jobs per user", "counter", inc=True)
             if self.args.user and r["user"] == self.args.user:
                 c.add("slurm_sacct_my_jobs_finished_total", 1, {"state": state},
                       "Your own finished jobs", "counter", inc=True)
@@ -762,6 +794,8 @@ def add_process_args(p, user=""):
     setting(p, "--per-user", False, bool, help="per-user job metrics (one series set per user)")
     setting(p, "--per-account", False, bool, help="per-account job metrics")
     setting(p, "--per-node", False, bool, help="per-node metrics (about 8 series per node)")
+    setting(p, "--focus-accounts", "",
+            help="accounts that also get per-partition, per-reason and per-user metrics, comma-separated")
     setting(p, "--partitions", "", help="only these partitions in partition metrics, comma-separated; empty = all")
     setting(p, "--min-eff-runtime", 300, non_negative_int,
             help="seconds a job must run to enter the efficiency histograms")
@@ -779,6 +813,10 @@ def finish_args(p, a):
     if accounts and not ACCOUNTS_RE.match(accounts):
         p.error("--sacct-accounts must be comma-separated account names, got %r" % accounts)
     a.partitions = set(x for x in getattr(a, "partitions", "").split(",") if x)
+    focus = getattr(a, "focus_accounts", "") or ""
+    if focus and not ACCOUNTS_RE.match(focus):
+        p.error("--focus-accounts must be comma-separated account names, got %r" % focus)
+    a.focus_accounts = set(x.lower() for x in focus.split(",") if x)  # Slurm stores accounts lowercase
     return a
 
 
