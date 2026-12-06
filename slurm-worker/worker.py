@@ -30,6 +30,7 @@ log = logging.getLogger("slurm_worker")
 
 MAX_BODY = 64 * 1048576          # compressed
 MAX_INFLATED = 1024 * 1048576    # decompressed (sshare is ~18 MB, squeue ~8 MB)
+MAX_INTERVAL = 86400             # cap on the push interval an agent may announce
 
 
 class State:
@@ -54,6 +55,7 @@ class State:
             if kind == "sacct" or collected >= c.last_success:
                 c.text = text
                 c.last_success = max(c.last_success, collected)
+                c.push_interval = announced_interval(meta)
             c.ok = 1
             c.last_duration = time.time() - t0
         return kind
@@ -71,10 +73,11 @@ class State:
 
     def render(self):
         now = time.time()
-        stale = self.args.stale_after
         live = []
         for c in self.collectors.values():
             with c.lock:
+                # a snapshot is stale once two pushes are missed, and never sooner than --stale-after
+                stale = max(self.args.stale_after, 2 * getattr(c, "push_interval", 0))
                 fresh = c.last_success and (c.name == "sacct" or now - c.last_success <= stale)
                 c.ok = 1 if fresh else 0
                 if c.last_success and not fresh:
@@ -94,6 +97,15 @@ class State:
                 m.add("slurm_worker_rejected_total", n, {"reason": reason}, "Rejected ingest requests", "counter")
         out.append(m.render())
         return "".join(out)
+
+
+def announced_interval(meta):
+    """The agent's push interval for this kind in seconds, 0 if absent or invalid."""
+    try:
+        v = float(meta.get("interval") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return v if 0 < v <= MAX_INTERVAL else 0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -191,7 +203,8 @@ def parse_args(argv=None):
     se.setting(p, "--metrics-listen", "0.0.0.0:9343", help="metrics listener (GET /metrics); internal network only")
     se.setting(p, "--token-file", "", help="file with the shared bearer token; else env %sTOKEN" % se.ENV_PREFIX)
     se.setting(p, "--prefix", "/slurm", help="path prefix the reverse proxy forwards")
-    se.setting(p, "--stale-after", 300, se.positive_int, help="seconds before an unrefreshed snapshot is dropped")
+    se.setting(p, "--stale-after", 300, se.positive_int, help="seconds before an unrefreshed snapshot is dropped; "
+               "at least twice the push interval the agent announces")
     se.add_process_args(p)
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args(argv)
