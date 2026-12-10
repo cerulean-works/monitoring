@@ -4,11 +4,14 @@
 Receives raw Slurm JSON from agent.py (POST /ingest, gzip, bearer token),
 turns it into Prometheus metrics with the same code the standalone exporter
 uses, keeps one row per finished job in SQLite, and serves GET /metrics for
-Prometheus.
+Prometheus. With a snapshot token it also keeps the latest squeue, sinfo, qos
+and wallet payloads as pushed and serves them to internal readers
+(GET /snapshot/<kind>).
 
 Listeners (separate ports, so a reverse proxy can only ever reach ingest):
   --listen          POST <prefix>/ingest from agents (bearer token), GET /healthz
-  --metrics-listen  GET /metrics for Prometheus, GET /healthz; internal network only
+  --metrics-listen  GET /metrics for Prometheus, GET /healthz,
+                    GET /snapshot/<kind> (snapshot token); internal network only
 """
 
 import argparse
@@ -31,17 +34,20 @@ log = logging.getLogger("slurm_worker")
 MAX_BODY = 64 * 1048576          # compressed
 MAX_INFLATED = 1024 * 1048576    # decompressed (sshare is ~18 MB, squeue ~8 MB)
 MAX_INTERVAL = 86400             # cap on the push interval an agent may announce
+SNAPSHOT_KINDS = ("squeue", "sinfo", "qos", "wallet")  # kept for GET /snapshot/<kind>; others 404
 
 
 class State:
-    def __init__(self, args):
+    def __init__(self, args, keep_snapshots=False):
         self.args = args
         self.collectors = {n: cls(args) for n, cls in se.COLLECTORS.items()}
+        self.keep_snapshots = keep_snapshots
+        self.snapshots = {}      # kind -> raw payload bytes of the newest accepted snapshot
         self.ingest = {}         # (source, kind) -> [last_ts, count, bytes]
         self.rejected = {}       # reason -> count
         self.lock = threading.Lock()
 
-    def handle(self, payload):
+    def handle(self, payload, raw=None):
         meta = payload.get("meta") or {}
         kind = meta.get("kind")
         c = self.collectors.get(kind)
@@ -56,6 +62,8 @@ class State:
                 c.text = text
                 c.last_success = max(c.last_success, collected)
                 c.push_interval = announced_interval(meta)
+                if self.keep_snapshots and raw is not None and kind in SNAPSHOT_KINDS:
+                    self.snapshots[kind] = raw
             c.ok = 1
             c.last_duration = time.time() - t0
         return kind
@@ -71,14 +79,27 @@ class State:
         with self.lock:
             self.rejected[reason] = self.rejected.get(reason, 0) + 1
 
+    def stale_after(self, c):
+        """Seconds a snapshot stays current: two missed pushes, never sooner than --stale-after."""
+        return max(self.args.stale_after, 2 * getattr(c, "push_interval", 0))
+
+    def snapshot(self, kind):
+        """(raw payload, collected_at, stale_after) of the newest snapshot of kind, or None."""
+        c = self.collectors.get(kind)
+        if c is None or kind not in SNAPSHOT_KINDS:
+            return None
+        with c.lock:
+            raw = self.snapshots.get(kind)
+            if raw is None or not c.last_success:
+                return None
+            return raw, c.last_success, self.stale_after(c)
+
     def render(self):
         now = time.time()
         live = []
         for c in self.collectors.values():
             with c.lock:
-                # a snapshot is stale once two pushes are missed, and never sooner than --stale-after
-                stale = max(self.args.stale_after, 2 * getattr(c, "push_interval", 0))
-                fresh = c.last_success and (c.name == "sacct" or now - c.last_success <= stale)
+                fresh = c.last_success and (c.name == "sacct" or now - c.last_success <= self.stale_after(c))
                 c.ok = 1 if fresh else 0
                 if c.last_success and not fresh:
                     # stop exposing an old snapshot as if it were current
@@ -112,9 +133,11 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "slurm-worker"
     timeout = 30  # seconds a client may take to send its request
 
-    def reply(self, code, body=b"", ctype="text/plain"):
+    def reply(self, code, body=b"", ctype="text/plain", headers=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -123,8 +146,16 @@ class Handler(BaseHTTPRequestHandler):
         log.debug("%s %s", self.address_string(), fmt % a)
 
 
-def make_metrics_handler(state):
-    """GET /metrics for Prometheus. Bind this listener to the internal network only."""
+def make_metrics_handler(state, snapshot_token="", prefix="/slurm"):
+    """GET /metrics for Prometheus and GET /snapshot/<kind> for internal readers.
+
+    Bind this listener to the internal network only; the snapshot route also needs its own
+    bearer token (never the agents' ingest token) and is off without one.
+    """
+    snapshot_paths = {}
+    for kind in SNAPSHOT_KINDS:
+        for p in (prefix.rstrip("/") + "/snapshot/" + kind, "/snapshot/" + kind):
+            snapshot_paths[p] = kind
 
     class MetricsHandler(Handler):
         def do_GET(self):
@@ -133,8 +164,29 @@ def make_metrics_handler(state):
                 self.reply(200, state.render().encode(), "text/plain; version=0.0.4; charset=utf-8")
             elif path == "/healthz":
                 self.reply(200, b"ok\n")
+            elif path in snapshot_paths:
+                self.snapshot(snapshot_paths[path])
             else:
                 self.reply(404, b"not found\n")
+
+        def snapshot(self, kind):
+            if not snapshot_token:
+                return self.reply(503, b"snapshot disabled: worker has no snapshot token\n")
+            auth = self.headers.get("Authorization", "")
+            if not hmac.compare_digest(auth.encode(), ("Bearer " + snapshot_token).encode()):
+                return self.reply(401, b"unauthorized\n")
+            snap = state.snapshot(kind)
+            if snap is None:
+                return self.reply(503, b"no snapshot\n")
+            raw, collected, stale = snap
+            age = max(time.time() - collected, 0.0)
+            meta = {"X-Snapshot-Collected-At": "%.3f" % collected,
+                    "X-Snapshot-Age-Seconds": "%.1f" % age,
+                    "X-Snapshot-Stale-After-Seconds": "%d" % stale,
+                    "Cache-Control": "no-store"}
+            if age > stale:
+                return self.reply(503, b"snapshot is stale\n", headers=meta)
+            self.reply(200, raw, "application/json", headers=meta)
 
     return MetricsHandler
 
@@ -177,7 +229,7 @@ def make_ingest_handler(state, token, prefix):
                 payload = json.loads(raw)
                 if not isinstance(payload, dict):
                     raise ValueError("payload is not an object")
-                kind = state.handle(payload)
+                kind = state.handle(payload, raw)
             except Exception as e:
                 log.warning("rejected payload from %s: %s", self.client_address[0], type(e).__name__)
                 state.reject("payload")
@@ -189,12 +241,26 @@ def make_ingest_handler(state, token, prefix):
     return IngestHandler
 
 
-def read_token(path):
-    """Token from --token-file, else SLURM_INGEST_TOKEN. Never logged or shown in --help."""
+def read_token(path, env="TOKEN"):
+    """Token from the file, else SLURM_INGEST_<env>. Never logged or shown in --help."""
     if path:
         with open(path) as f:
             return f.read().strip()
-    return os.environ.get(se.ENV_PREFIX + "TOKEN", "").strip()
+    return os.environ.get(se.ENV_PREFIX + env, "").strip()
+
+
+def snapshot_token(path, ingest_token):
+    """The snapshot readers' token, or "" (route disabled) when unset, short or the ingest token."""
+    token = read_token(path, "SNAPSHOT_TOKEN")
+    if not token:
+        return ""
+    if len(token) < 32:
+        log.error("snapshot token shorter than 32 characters: snapshot route disabled")
+        return ""
+    if ingest_token and hmac.compare_digest(token.encode(), ingest_token.encode()):
+        log.error("snapshot token equals the ingest token: snapshot route disabled")
+        return ""
+    return token
 
 
 def parse_args(argv=None):
@@ -202,6 +268,9 @@ def parse_args(argv=None):
     se.setting(p, "--listen", "0.0.0.0:9342", help="ingest listener (POST <prefix>/ingest); route the proxy here only")
     se.setting(p, "--metrics-listen", "0.0.0.0:9343", help="metrics listener (GET /metrics); internal network only")
     se.setting(p, "--token-file", "", help="file with the shared bearer token; else env %sTOKEN" % se.ENV_PREFIX)
+    se.setting(p, "--snapshot-token-file", "",
+               help="file with the bearer token for GET /snapshot/<kind> (%s) on the metrics listener; "
+               "else env %sSNAPSHOT_TOKEN; empty = route disabled" % (",".join(SNAPSHOT_KINDS), se.ENV_PREFIX))
     se.setting(p, "--prefix", "/slurm", help="path prefix the reverse proxy forwards")
     se.setting(p, "--stale-after", 300, se.positive_int, help="seconds before an unrefreshed snapshot is dropped; "
                "at least twice the push interval the agent announces")
@@ -238,11 +307,14 @@ def main(argv=None):
     if args.job_db:
         os.makedirs(os.path.dirname(os.path.abspath(args.job_db)), exist_ok=True)
 
-    state = State(args)
-    serve(args.metrics_listen, make_metrics_handler(state))
+    snap_token = snapshot_token(args.snapshot_token_file, token)
+
+    state = State(args, keep_snapshots=bool(snap_token))
+    serve(args.metrics_listen, make_metrics_handler(state, snap_token, args.prefix))
     serve(args.listen, make_ingest_handler(state, token, args.prefix))
-    log.info("ingest on %s (%s/ingest), metrics on %s, job db %s",
-             args.listen, args.prefix.rstrip("/"), args.metrics_listen, args.job_db or "off")
+    log.info("ingest on %s (%s/ingest), metrics on %s, snapshot route %s, job db %s",
+             args.listen, args.prefix.rstrip("/"), args.metrics_listen,
+             "on" if snap_token else "off", args.job_db or "off")
     threading.Event().wait()
 
 
