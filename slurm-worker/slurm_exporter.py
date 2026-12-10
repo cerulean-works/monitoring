@@ -17,6 +17,8 @@ Raw text kinds for the agent -> worker -> Canopy path (no metrics, not in the de
   sinfo   - Canopy's partition summary
   qos     - sacctmgr show qos / show assoc (--qos-accounts), scontrol show partition
   wallet  - NCHC's `wallet <project>` (--wallet-project)
+
+Agent only: jobdetails - Canopy's on-demand `sacct -j <id>`, long-polled from the worker.
 """
 
 import argparse
@@ -855,6 +857,81 @@ COLLECTORS = {c.name: c for c in (SqueueCollector, NodesCollector, SacctCollecto
 
 
 # --------------------------------------------------------------------------- #
+# Job Details: one on-demand `sacct -j <id>` that Canopy asks for through the worker.
+# The agent builds the command from {jobId, level} only; nobody else ever supplies command text.
+# The field lists are verbatim copies of Canopy's (src/lib/server/slurm/commands/sacct.ts, the
+# canonical copy); every result echoes the list it used so Canopy can detect drift.
+# --------------------------------------------------------------------------- #
+JOBDETAILS = "jobdetails"   # agent-only kind: a long-poll thread, not an interval collector
+# plain id, array task 123_4, het component 456+1; ASCII digits only (Python's \d is Unicode)
+JOB_ID_RE = re.compile(r"^[1-9][0-9]{0,9}(?:_[0-9]{1,7})?(?:\+[0-9]{1,3})?\Z")
+JOBDETAILS_FIELDS = {
+    "base": "JobID,User,Account,Partition,QOS,State,ExitCode,Submit,Start,End,Elapsed,ReqTRES,AllocTRES,"
+            "JobName",
+    "extended": "JobID,User,Account,Partition,QOS,State,ExitCode,Submit,Start,End,Elapsed,ReqTRES,AllocTRES,"
+                "NNodes,NCPUS,NodeList,Timelimit,CPUTimeRAW,TotalCPU,JobName",
+    "full": "JobID,User,Account,Partition,QOS,State,ExitCode,Submit,Start,End,Elapsed,ReqTRES,AllocTRES,"
+            "NNodes,NCPUS,NodeList,Timelimit,CPUTimeRAW,TotalCPU,Group,Cluster,Reservation,Priority,Eligible,"
+            "Suspended,DerivedExitCode,Reason,Constraints,ReqMem,ReqCPUS,ReqNodes,UserCPU,SystemCPU,AveCPU,"
+            "NTasks,MaxRSS,MaxRSSNode,MaxRSSTask,AveRSS,MaxVMSize,MaxDiskRead,MaxDiskWrite,ConsumedEnergyRaw,"
+            "TRESUsageInMax,TRESUsageInTot,TRESUsageOutTot,JobName",
+}
+JOBDETAILS_MAX_STDOUT = 1048576   # bytes, UTF-8
+JOBDETAILS_MAX_STDERR = 65536
+
+
+def valid_job_id(job_id):
+    return isinstance(job_id, str) and bool(JOB_ID_RE.match(job_id))
+
+
+def valid_level(level):
+    return isinstance(level, str) and level in JOBDETAILS_FIELDS
+
+
+def jobdetails_command(job_id, level):
+    """Canopy's sacct command for one job, as argv (no shell)."""
+    if not valid_job_id(job_id):
+        raise ValueError("invalid job id")
+    if not valid_level(level):
+        raise ValueError("invalid level")
+    fields = JOBDETAILS_FIELDS[level]
+    argv = ["sacct", "-n", "-P", "--noconvert", "-j", job_id, "-o", fields]
+    return Command("env TZ=UTC SLURM_TIME_FORMAT=standard " + " ".join(argv), argv,
+                   {"TZ": "UTC", "SLURM_TIME_FORMAT": "standard"})
+
+
+def cap_text(s, limit):
+    """s cut to at most limit UTF-8 bytes (on a character boundary), and whether it was cut."""
+    b = s.encode("utf-8", "replace")
+    if len(b) <= limit:
+        return s, False
+    return b[:limit].decode("utf-8", "ignore"), True
+
+
+def run_jobdetails(job_id, level, timeout):
+    """Run the Job Details sacct; its verbatim result. A timeout is a result, not an exception."""
+    cmd = jobdetails_command(job_id, level)
+    t0 = time.time()
+    res = {"jobId": job_id, "level": level, "fields": JOBDETAILS_FIELDS[level], "exit": None,
+           "stdout": "", "stderr": "", "timedOut": False, "truncated": False, "startedAt": t0}
+    try:
+        p = subprocess.run(cmd.argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                           env=dict(os.environ, **cmd.env))
+        res["exit"] = p.returncode
+        out, err = p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        res["timedOut"] = True
+        out, err = "", "timed out after %ds" % timeout
+    except OSError as e:
+        out, err = "", "could not run sacct: %s" % type(e).__name__
+    res["stdout"], cut_out = cap_text(out, JOBDETAILS_MAX_STDOUT)
+    res["stderr"], cut_err = cap_text(err, JOBDETAILS_MAX_STDERR)
+    res["truncated"] = cut_out or cut_err
+    res["finishedAt"] = time.time()
+    return res
+
+
+# --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
 def render_all(collectors):
@@ -992,10 +1069,13 @@ def add_process_args(p, user=""):
     setting(p, "--job-db", "", help="SQLite file with one row per finished job; empty = off")
 
 
-def finish_args(p, a):
-    """Validate and normalize settings shared by every entry point."""
+def finish_args(p, a, extra=()):
+    """Validate and normalize settings shared by every entry point.
+
+    extra: names besides COLLECTORS this entry point accepts in --collectors (the agent's jobdetails).
+    """
     names = [x.strip() for x in getattr(a, "collectors", "").split(",") if x.strip()]
-    unknown = [n for n in names if n not in COLLECTORS]
+    unknown = [n for n in names if n not in COLLECTORS and n not in extra]
     if unknown:
         p.error("unknown collectors: %s" % ", ".join(unknown))
     a.collector_names = names
