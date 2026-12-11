@@ -108,6 +108,9 @@ services:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/targets:/etc/prometheus/targets:ro
       - "${PROMETHEUS_DATA_DIR:-${MONITORING_DATA_DIR:+${MONITORING_DATA_DIR}/}prometheus-data}:/prometheus"
+    configs:
+      - source: prometheus-node-targets
+        target: /etc/prometheus/nodes/nodes.json
     depends_on:
       storage-init:
         condition: service_completed_successfully
@@ -140,6 +143,11 @@ services:
       prometheus:
         condition: service_started
     restart: unless-stopped
+
+configs:
+  # Remote Node Exporter targets in Prometheus file_sd JSON; an empty list when unset.
+  prometheus-node-targets:
+    content: ${PROMETHEUS_NODE_TARGETS:-[]}
 
 volumes:
   prometheus-data:

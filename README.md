@@ -153,6 +153,30 @@ rate(node_network_receive_bytes_total[1m]) * 8
 rate(node_network_transmit_bytes_total[1m]) * 8
 ```
 
+## Remote hosts
+
+Prometheus can also scrape Node Exporters on other hosts, such as the S3 edge servers. Their metrics are kept under `job="remote_nodes"`, apart from this host's `node_exporter` job, so the host dashboards are unchanged.
+
+On each remote host, run Node Exporter on its private address, and allow only the Prometheus host to reach it in the host firewall and any cloud security group:
+
+```bash
+docker run -d --name node-exporter --restart unless-stopped --net host --pid host \
+  -v /:/host:ro,rslave prom/node-exporter:v1.12.1 \
+  --path.rootfs=/host --web.listen-address=<private-ip>:9100 \
+  --collector.netdev.device-exclude='^veth.*'
+sudo ufw allow from <prometheus-host-ip> to any port 9100 proto tcp
+```
+
+Then list the hosts in `PROMETHEUS_NODE_TARGETS` in `.env`, as Prometheus file_sd JSON on one line. Each group's labels are added to its targets: `instance` names the host in dashboards, and `role` groups hosts.
+
+```dotenv
+PROMETHEUS_NODE_TARGETS='[{"targets":["10.0.0.11:9100"],"labels":{"instance":"edge-1","role":"s3-edge"}},{"targets":["10.0.0.12:9100"],"labels":{"instance":"edge-2","role":"s3-edge"}}]'
+```
+
+Compose writes the list into Prometheus as `/etc/prometheus/nodes/nodes.json`; unset, the list is empty. The addresses stay in `.env`, out of the repository. After changing the list, recreate Prometheus with `docker compose up -d --force-recreate prometheus`, then check the `remote_nodes` targets at `http://localhost:9090/targets`.
+
+Open Grafana's **S3 Edge Nodes** dashboard for the hosts with `role` `s3-edge`. It shows the fleet's total and per-node receive and transmit bandwidth, established TCP connections, packets, errors and drops, and CPU: utilization per node, the busiest core, CPU time by mode, and load per core. The **Device** list omits loopback, Docker bridges, and container interfaces, so the totals count each byte once, on the host's network card. A node's receive and transmit both include its traffic with clients and with the S3 server.
+
 ## Process monitoring
 
 [process-exporter](https://github.com/ncabatoff/process-exporter) is included in every mode and scraped through `process-exporter:9256` every second. It reads the Linux host's `/proc` through a read-only mount, uses the host PID namespace, and runs as root with `SYS_PTRACE` to read process counters across users. It does not publish a host port. On Docker Desktop or OrbStack, these are the Docker Linux VM's processes, rather than native macOS processes.
@@ -411,6 +435,7 @@ monitoring/
 │   │   ├── 23382_rev1.json
 │   │   ├── 24784_rev1.json
 │   │   ├── process-monitoring.json
+│   │   ├── s3-edge-nodes.json
 │   │   └── vllm-comprehensive.json
 │   └── provisioning/
 │       ├── dashboards/
