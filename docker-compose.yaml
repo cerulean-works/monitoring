@@ -73,6 +73,8 @@ services:
 
   # Receives Slurm data pushed by agents on cluster login nodes and exposes it as metrics.
   # Route the reverse proxy to port 9342 (POST /slurm/ingest) only; Prometheus scrapes 9343.
+  # 9343 also serves GET /snapshot/<kind> (squeue, sinfo, qos, wallet) to internal readers holding
+  # SLURM_WORKER_SNAPSHOT_TOKEN.
   slurm-worker:
     container_name: slurm-worker
     build: ./slurm-worker
@@ -82,11 +84,13 @@ services:
       - ALL
     environment:
       SLURM_INGEST_TOKEN: ${SLURM_WORKER_TOKEN:-}
+      SLURM_INGEST_SNAPSHOT_TOKEN: ${SLURM_WORKER_SNAPSHOT_TOKEN:-}
       SLURM_INGEST_PREFIX: /slurm
       SLURM_INGEST_JOB_DB: /data/jobs.db
       SLURM_INGEST_USER: ${SLURM_WORKER_USER:-}
       SLURM_INGEST_PER_ACCOUNT: ${SLURM_WORKER_PER_ACCOUNT:-1}
       SLURM_INGEST_PER_USER: ${SLURM_WORKER_PER_USER:-0}
+      SLURM_INGEST_FOCUS_ACCOUNTS: ${SLURM_WORKER_FOCUS_ACCOUNTS:-}
     volumes:
       - slurm-worker-data:/data
     restart: unless-stopped
@@ -104,6 +108,9 @@ services:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/targets:/etc/prometheus/targets:ro
       - "${PROMETHEUS_DATA_DIR:-${MONITORING_DATA_DIR:+${MONITORING_DATA_DIR}/}prometheus-data}:/prometheus"
+    configs:
+      - source: prometheus-node-targets
+        target: /etc/prometheus/nodes/nodes.json
     depends_on:
       storage-init:
         condition: service_completed_successfully
@@ -136,6 +143,11 @@ services:
       prometheus:
         condition: service_started
     restart: unless-stopped
+
+configs:
+  # Remote Node Exporter targets in Prometheus file_sd JSON; an empty list when unset.
+  prometheus-node-targets:
+    content: ${PROMETHEUS_NODE_TARGETS:-[]}
 
 volumes:
   prometheus-data:

@@ -153,6 +153,30 @@ rate(node_network_receive_bytes_total[1m]) * 8
 rate(node_network_transmit_bytes_total[1m]) * 8
 ```
 
+## Remote hosts
+
+Prometheus can also scrape Node Exporters on other hosts, such as the S3 edge servers. Their metrics are kept under `job="remote_nodes"`, apart from this host's `node_exporter` job, so the host dashboards are unchanged.
+
+On each remote host, run Node Exporter on its private address, and allow only the Prometheus host to reach it in the host firewall and any cloud security group:
+
+```bash
+docker run -d --name node-exporter --restart unless-stopped --net host --pid host \
+  -v /:/host:ro,rslave prom/node-exporter:v1.12.1 \
+  --path.rootfs=/host --web.listen-address=<private-ip>:9100 \
+  --collector.netdev.device-exclude='^veth.*'
+sudo ufw allow from <prometheus-host-ip> to any port 9100 proto tcp
+```
+
+Then list the hosts in `PROMETHEUS_NODE_TARGETS` in `.env`, as Prometheus file_sd JSON on one line. Each group's labels are added to its targets: `instance` names the host in dashboards, and `role` groups hosts.
+
+```dotenv
+PROMETHEUS_NODE_TARGETS='[{"targets":["10.0.0.11:9100"],"labels":{"instance":"edge-1","role":"s3-edge"}},{"targets":["10.0.0.12:9100"],"labels":{"instance":"edge-2","role":"s3-edge"}}]'
+```
+
+Compose writes the list into Prometheus as `/etc/prometheus/nodes/nodes.json`; unset, the list is empty. The addresses stay in `.env`, out of the repository. After changing the list, recreate Prometheus with `docker compose up -d --force-recreate prometheus`, then check the `remote_nodes` targets at `http://localhost:9090/targets`.
+
+Open Grafana's **S3 Edge Nodes** dashboard for the hosts with `role` `s3-edge`. It shows the fleet's total and per-node receive and transmit bandwidth, established TCP connections, packets, errors and drops, and CPU: utilization per node, the busiest core, CPU time by mode, and load per core. The **Device** list omits loopback, Docker bridges, and container interfaces, so the totals count each byte once, on the host's network card. A node's receive and transmit both include its traffic with clients and with the S3 server.
+
 ## Process monitoring
 
 [process-exporter](https://github.com/ncabatoff/process-exporter) is included in every mode and scraped through `process-exporter:9256` every second. It reads the Linux host's `/proc` through a read-only mount, uses the host PID namespace, and runs as root with `SYS_PTRACE` to read process counters across users. It does not publish a host port. On Docker Desktop or OrbStack, these are the Docker Linux VM's processes, rather than native macOS processes.
@@ -204,10 +228,12 @@ Cluster login nodes usually accept no inbound connections, so Prometheus cannot 
 ```text
 login node agent --HTTPS POST /slurm/ingest--> Cloudflare Tunnel --> Traefik --> slurm-worker:9342
                                                        Prometheus --GET /metrics--> slurm-worker:9343
+                                        internal reader --GET /snapshot/<kind>--> slurm-worker:9343
 ```
 
 - **Ingest route**: the worker has two listeners. Port `9342` accepts only `POST /slurm/ingest` (and `GET /healthz`); `/metrics` is served only on port `9343`. Route the reverse proxy (for example a Dokploy domain with path `/slurm/ingest` and a matching Cloudflare Tunnel public hostname) to port `9342` only, and never publish `9343`.
 - **Token**: set `SLURM_WORKER_TOKEN` (at least 32 characters) in `.env` and give the same value to the agent. It is the only credential: anyone holding it can write Slurm metrics and job records. Without it the worker starts, serves `/metrics`, and answers ingest with `503`.
+- **Snapshots**: with `SLURM_WORKER_SNAPSHOT_TOKEN` set (at least 32 characters, different from `SLURM_WORKER_TOKEN`), port `9343` also serves `GET /snapshot/<kind>` for `squeue`, `sinfo`, `qos` and `wallet` (any other kind is `404`): the newest payload of that kind exactly as the agent pushed it, with `X-Snapshot-Collected-At`, `X-Snapshot-Age-Seconds` and `X-Snapshot-Stale-After-Seconds` headers. It needs `Authorization: Bearer <snapshot token>` (`401` otherwise) and answers `503` when the route is disabled, no snapshot has arrived, or the snapshot is stale (same rule as `/metrics`). The ingest token cannot read it and the snapshot token cannot write. Any container on a network the worker shares (for example `dokploy-network`, which Traefik and other apps also join) can reach port `9343`, so the token, not the network, is the access control. The squeue snapshot holds the same job data as squeue, `qos` holds the configured accounts' associations (user names) and `wallet` a project code and its SU balance; treat them as internal. `sinfo`, `qos` and `wallet` are raw command output for Canopy and produce no metrics; the agent only pushes them when they are added to its collectors (see the slurm-ingest README). No new worker setting is needed. Canopy reads them as `http://slurm-worker:9343` with `transport: worker`.
 - **Data**: pushed data includes user names, accounts, job names, working directories, and submit lines of every job visible on the cluster (batch scripts are removed by the agent). Treat `/metrics` and the job database as internal.
 - **Accounting history**: one row per finished job (wait, runtime, allocated CPUs/GPUs, CPU and memory efficiency, disk I/O) is stored in SQLite in the `slurm-worker-data` volume at `/data/jobs.db`.
 - **Staleness**: queue and node snapshots older than 5 minutes are dropped instead of being shown as current. `sacct` metrics are counters and histograms; use `rate()` / `increase()`.
@@ -230,7 +256,7 @@ slurm_partition_gpus_alloc / slurm_partition_gpus_total
 histogram_quantile(0.9, sum by (le, partition) (rate(slurm_sacct_job_wait_seconds_bucket[6h])))
 ```
 
-Open Grafana's **Slurm** dashboard and optionally narrow the **Partition** list. It shows pipeline health (worker scrape, collectors, time since the last push, `sacct` lag, rejected pushes, fair-share), the queue (running and pending jobs, pending reasons, longest wait), GPU and node allocation, finished jobs of the monitored accounts (outcomes, queue wait, CPU and memory efficiency, GPU-hours), and slurmctld scheduler statistics. **Cluster GPUs** counts each node once and ignores the partition filter; partitions can share nodes, so per-partition panels count a shared node in each of its partitions. **Longest pending wait** covers only jobs pending for `Priority` or `Resources`, measured from eligible time: held, dependency, and QOS- or account-limited jobs can wait indefinitely. Finished-job panels lag by the agent's `sacct` delay (10 minutes by default), and their counters restart from zero when `slurm-worker` restarts; `increase()` handles the reset. Per-account panels are empty when `SLURM_WORKER_PER_ACCOUNT=0`. **My fair-share** needs `SLURM_WORKER_USER` set to the Slurm user whose fair-share to show.
+Open Grafana's **Slurm** dashboard and optionally narrow the **Partition** list. It shows pipeline health (worker scrape, collectors, time since the last push, `sacct` lag, rejected pushes, fair-share), the queue (running and pending jobs, pending reasons, longest wait), GPU and node allocation, finished jobs of the monitored accounts (outcomes, queue wait, CPU and memory efficiency, GPU-hours), and slurmctld scheduler statistics. **Cluster GPUs** counts each node once and ignores the partition filter; partitions can share nodes, so per-partition panels count a shared node in each of its partitions. **Longest pending wait** covers only jobs pending for `Priority` or `Resources`, measured from eligible time: held, dependency, and QOS- or account-limited jobs can wait indefinitely. Finished-job panels lag by the agent's `sacct` delay (10 minutes by default), and their counters restart from zero when `slurm-worker` restarts; `increase()` handles the reset. Per-account panels are empty when `SLURM_WORKER_PER_ACCOUNT=0`. **My fair-share** needs `SLURM_WORKER_USER` set to the Slurm user whose fair-share to show. The **Account** row needs `SLURM_WORKER_FOCUS_ACCOUNTS`, a comma-separated list of accounts that get per-partition, per-reason, and per-user metrics; pick one in the **Account** list. Only listed accounts are expanded, so the number of series stays small. **Account fair-share** is the account's LevelFS (`slurm_account_fairshare_level`, normalized shares divided by effective usage): above 1 the account has used less than its share, below 1 more. It replaces `slurm_account_fairshare`, which Slurm leaves at 0 for every account.
 
 Prometheus and Grafana read `prometheus/` and `grafana/` through bind mounts. A deployment tool that replaces the whole checkout instead of updating it in place, as Dokploy does, leaves running containers on the deleted files: new scrape jobs and dashboards appear only once those containers are recreated. Recreate them after such a deploy, or add `--force-recreate` to the tool's compose command.
 
@@ -409,6 +435,7 @@ monitoring/
 │   │   ├── 23382_rev1.json
 │   │   ├── 24784_rev1.json
 │   │   ├── process-monitoring.json
+│   │   ├── s3-edge-nodes.json
 │   │   └── vllm-comprehensive.json
 │   └── provisioning/
 │       ├── dashboards/

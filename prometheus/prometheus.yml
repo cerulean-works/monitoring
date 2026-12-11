@@ -39,6 +39,13 @@ scrape_configs:
         target_label: instance
         replacement: "node-exporter:9100"
 
+  # Other hosts running their own Node Exporter, such as S3 edge servers. The target list comes
+  # from PROMETHEUS_NODE_TARGETS (see README), so host addresses stay out of the repository.
+  - job_name: "remote_nodes"
+    file_sd_configs:
+      - files:
+          - '/etc/prometheus/nodes/*.json'
+
   - job_name: "process_exporter"
     static_configs:
       - targets:

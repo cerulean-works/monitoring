@@ -11,12 +11,20 @@ Collectors:
   nodes   - node states, per-node and per-partition CPU / memory / GPU usage
   sacct   - finished-job counters (count, wait, runtime, CPU/GPU-seconds)
   sdiag   - slurmctld scheduler and RPC statistics
-  sshare  - fair-share factors (yours, and accounts with usage)
+  sshare  - fair-share: your factor; LevelFS and shares of accounts with usage
+
+Raw text kinds for the agent -> worker -> Canopy path (no metrics, not in the default set):
+  sinfo   - Canopy's partition summary
+  qos     - sacctmgr show qos / show assoc (--qos-accounts), scontrol show partition
+  wallet  - NCHC's `wallet <project>` (--wallet-project)
+
+Agent only: jobdetails - Canopy's on-demand `sacct -j <id>`, long-polled from the worker.
 """
 
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -46,6 +54,16 @@ def num(v, default=0):
     if v is None:
         return default
     return v
+
+
+def finite(v):
+    """A Slurm JSON number as a float, or None when unset, infinite or not a number."""
+    v = num(v, None)
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
 
 
 NO_VAL = 0xFFFFFFF0  # Slurm's NO_VAL / INFINITE sentinels sit at the top of uint32
@@ -213,11 +231,26 @@ class Collector:
 SCHEDULER_REASONS = {"Priority", "Resources", "None"}
 
 
+def scheduler_wait(j, now):
+    """Seconds since eligible time if the job waits for its turn or resources, else None."""
+    if j.get("state_reason", "") not in SCHEDULER_REASONS:
+        return None
+    since = ts(num(j.get("eligible_time"))) or ts(num(j.get("submit_time")))
+    return round(max(now - since, 0)) if since else None
+
+
+def keep_max(m, name, labels, value, help):
+    """Gauge holding the largest value seen; a None value still creates the series at 0."""
+    fam = m._families.setdefault(name, ["gauge", help, {}])[2]
+    k = tuple(sorted(labels.items()))
+    fam[k] = max(fam.get(k, 0), value or 0)
+
+
 class SqueueCollector(Collector):
     name = "squeue"
 
     def fetch(self):
-        return run_json(["squeue", "--json"], self.args.timeout), {"collected_at": time.time()}
+        return run_json(["squeue", "--all", "--json"], self.args.timeout), {"collected_at": time.time()}
 
     def process(self, data, meta):
         now = meta.get("collected_at") or time.time()
@@ -249,15 +282,9 @@ class SqueueCollector(Collector):
                 m.add("slurm_jobs_pending_reason", 1,
                       {"partition": part, "reason": j.get("state_reason", "")},
                       "Pending jobs by reason", inc=True)
-                fam = m._families.setdefault("slurm_jobs_pending_wait_seconds_max", [
-                    "gauge", "Longest current wait since eligible time of pending jobs whose reason "
-                    "is Priority or Resources", {}])[2]
-                k = (("partition", part),)
-                fam.setdefault(k, 0)
-                if j.get("state_reason", "") in SCHEDULER_REASONS:
-                    since = ts(num(j.get("eligible_time"))) or ts(num(j.get("submit_time")))
-                    if since:
-                        fam[k] = max(fam[k], round(max(now - since, 0)))
+                keep_max(m, "slurm_jobs_pending_wait_seconds_max", {"partition": part}, scheduler_wait(j, now),
+                         "Longest current wait since eligible time of pending jobs whose reason "
+                         "is Priority or Resources")
 
             if self.args.per_account:
                 lbl = {"account": j.get("account", ""), "state": state}
@@ -269,6 +296,22 @@ class SqueueCollector(Collector):
                 m.add("slurm_user_jobs", 1, lbl, "Jobs per user", inc=True)
                 m.add("slurm_user_gpus", gpus, lbl, "GPUs per user", inc=True)
                 m.add("slurm_user_cpus", cpus, lbl, "CPUs per user", inc=True)
+
+            acct = (j.get("account") or "").lower()
+            if acct in self.args.focus_accounts:
+                fl = {"account": acct, "partition": part, "state": state}
+                m.add("slurm_focus_jobs", 1, fl, "Jobs of focus accounts", inc=True)
+                m.add("slurm_focus_gpus", gpus, fl, "GPUs of focus-account jobs (allocated or requested)", inc=True)
+                m.add("slurm_focus_cpus", cpus, fl, "CPUs of focus-account jobs (allocated or requested)", inc=True)
+                ul = {"account": acct, "user": j.get("user_name", ""), "state": state}
+                m.add("slurm_focus_user_jobs", 1, ul, "Jobs of focus accounts per user", inc=True)
+                m.add("slurm_focus_user_gpus", gpus, ul, "GPUs of focus-account jobs per user", inc=True)
+                if state == "PENDING":
+                    m.add("slurm_focus_pending_reason", 1, {"account": acct, "reason": j.get("state_reason", "")},
+                          "Pending focus-account jobs by reason", inc=True)
+                    keep_max(m, "slurm_focus_pending_wait_seconds_max", {"account": acct}, scheduler_wait(j, now),
+                             "Longest current wait since eligible time of focus-account jobs pending "
+                             "for Priority or Resources")
 
             # Your own jobs: per-job series are fine because cardinality is small.
             if me and j.get("user_name") == me:
@@ -303,7 +346,7 @@ class NodesCollector(Collector):
     name = "nodes"
 
     def fetch(self):
-        return run_json(["scontrol", "show", "nodes", "--json"], self.args.timeout), {"collected_at": time.time()}
+        return run_json(["scontrol", "--all", "show", "nodes", "--json"], self.args.timeout), {"collected_at": time.time()}
 
     def process(self, data, meta):
         now = meta.get("collected_at") or time.time()
@@ -570,6 +613,13 @@ class SacctCollector(Collector):
                 ul = {"user": r["user"]}
                 c.add("slurm_sacct_user_gpu_seconds_total", r["elapsed_s"] * r["gpus"], ul,
                       "Allocated GPU-seconds of finished jobs per user", "counter", inc=True)
+            acct = (r["account"] or "").lower()
+            if acct in self.args.focus_accounts:
+                c.add("slurm_sacct_focus_jobs_finished_total", 1, {"account": acct, "state": state},
+                      "Finished jobs of focus accounts", "counter", inc=True)
+                c.add("slurm_sacct_focus_user_gpu_seconds_total", r["elapsed_s"] * r["gpus"],
+                      {"account": acct, "user": r["user"]},
+                      "Allocated GPU-seconds of finished focus-account jobs per user", "counter", inc=True)
             if self.args.user and r["user"] == self.args.user:
                 c.add("slurm_sacct_my_jobs_finished_total", 1, {"state": state},
                       "Your own finished jobs", "counter", inc=True)
@@ -600,8 +650,16 @@ class SshareCollector(Collector):
                 m.add("slurm_my_fairshare", fs, l, "Your fair-share factor per account (0..1, higher = more priority)")
                 m.add("slurm_my_share_effective_usage", eff, l, "Your effective usage per account")
             elif typ == "ASSOCIATION" and (s.get("usage") or 0) > 0:
+                # Slurm computes FairShare (factor) only for USER rows; on an account row it is
+                # always 0. The account-level value is LevelFS = NormShares / EffectvUsage.
                 l = {"account": s.get("name", ""), "parent": s.get("parent", "")}
-                m.add("slurm_account_fairshare", fs, l, "Account fair-share factor")
+                level = finite((s.get("fairshare") or {}).get("level"))
+                if level is not None:  # infinite (no effective usage) or unset: no sample
+                    m.add("slurm_account_fairshare_level", level, l,
+                          "Account LevelFS (NormShares / EffectvUsage): >1 under-served, <1 over-served")
+                norm = finite(s.get("shares_normalized"))
+                if norm is not None:
+                    m.add("slurm_account_share_normalized", norm, l, "Account normalized shares (NormShares)")
                 m.add("slurm_account_share_effective_usage", eff, l, "Account effective (decayed) usage share")
                 m.add("slurm_account_share_raw_usage", s.get("usage") or 0, l, "Account raw (decayed) usage")
         return m.render()
@@ -639,7 +697,238 @@ class SdiagCollector(Collector):
         return m.render()
 
 
-COLLECTORS = {c.name: c for c in (SqueueCollector, NodesCollector, SacctCollector, SdiagCollector, SshareCollector)}
+# --------------------------------------------------------------------------- #
+# raw text snapshots (sinfo, qos, wallet): agent -> worker -> GET /snapshot/<kind>
+#
+# No metrics: the worker keeps the newest payload for an internal reader (Canopy), which parses
+# it with its own parsers. Each command is the exact read-only command Canopy would otherwise
+# send over SSH (same format strings, same fallback), recorded under that command string, so the
+# reader answers its own command lookups from the snapshot. Values are validated and passed as
+# argv, never through a shell.
+# --------------------------------------------------------------------------- #
+SINFO_FORMAT = "@@SIP@@%P#|#%a#|#%l#|#%F"
+QOS_FIELDS = ("Name", "Priority", "MaxWall", "GrpTRES", "MaxTRESPJ", "MaxTRESPU", "MaxTRESPA",
+              "MaxJobsPU", "MaxJobsPA", "MaxSubmitJobsPU", "MaxSubmitJobsPA", "Flags")
+QOS_BASIC_FIELDS = tuple(f for f in QOS_FIELDS if not f.endswith("PA"))  # older Slurm lacks *PA
+ASSOC_FIELDS = ("Cluster", "Account", "User", "Partition", "ParentName", "QOS", "DefaultQOS")
+SLURM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")   # an account or Slurm cluster name
+PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")        # a `wallet` project code
+UNSUPPORTED_FIELD_RE = re.compile(r"unknown field|invalid field|unknown format|bad format|not a valid", re.I)
+MAX_STDERR = 2000
+MAX_COMMANDS = 8
+
+
+class Command:
+    """One read-only command: what it is called in the snapshot, and how it runs (argv, no shell)."""
+
+    def __init__(self, display, argv, env=None):
+        self.display, self.argv, self.env = display, argv, env or {}
+
+
+def sinfo_command():
+    return Command("env SLURM_TIME_FORMAT=standard sinfo --all --noheader --format='%s'" % SINFO_FORMAT,
+                   ["sinfo", "--all", "--noheader", "--format=" + SINFO_FORMAT],
+                   {"SLURM_TIME_FORMAT": "standard"})
+
+
+def qos_command(fields=QOS_FIELDS):
+    argv = ["sacctmgr", "--readonly", "--noheader", "--parsable2", "show", "qos", "format=" + ",".join(fields)]
+    return Command(" ".join(argv), argv)
+
+
+def partition_command():
+    argv = ["scontrol", "--all", "--oneliner", "show", "partition"]
+    return Command(" ".join(argv), argv)
+
+
+def assoc_command(accounts, slurm_cluster=""):
+    if not accounts or not all(SLURM_NAME_RE.match(a) for a in accounts):
+        raise ValueError("invalid account list")
+    if slurm_cluster and not SLURM_NAME_RE.match(slurm_cluster):
+        raise ValueError("invalid Slurm cluster name")
+    # Slurm stores account names in lowercase; matching is case-insensitive.
+    where = (["cluster=" + slurm_cluster.lower()] if slurm_cluster else []) + \
+        ["account=" + ",".join(a.lower() for a in accounts)]
+    argv = ["sacctmgr", "--readonly", "--noheader", "--parsable2", "show", "assoc", "where"] + where + \
+        ["format=" + ",".join(ASSOC_FIELDS)]
+    return Command(" ".join(argv), argv)
+
+
+def wallet_command(project):
+    if not PROJECT_RE.match(project or ""):
+        raise ValueError("invalid wallet project code")
+    return Command("wallet " + project, ["wallet", project])
+
+
+def run_text(cmd, timeout):
+    """Run cmd; its output and exit status as a snapshot entry. Raises on timeout or a missing binary."""
+    t0 = time.time()
+    env = dict(os.environ, **cmd.env) if cmd.env else None
+    p = subprocess.run(cmd.argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True, timeout=timeout, env=env)
+    log.debug("%s took %.2fs", cmd.argv[0], time.time() - t0)
+    return {"command": cmd.display, "exit": p.returncode, "stdout": p.stdout,
+            "stderr": p.stderr.strip()[:MAX_STDERR]}
+
+
+def run_required(cmd, timeout):
+    e = run_text(cmd, timeout)
+    if e["exit"] != 0:
+        raise RuntimeError("%s exited %d: %s" % (cmd.argv[0], e["exit"], e["stderr"][:300]))
+    return e
+
+
+def run_optional(cmd, timeout):
+    """A part the reader may do without: a failure is recorded in the snapshot, not raised."""
+    try:
+        return run_text(cmd, timeout)
+    except subprocess.TimeoutExpired:
+        return {"command": cmd.display, "exit": -1, "stdout": "", "stderr": "timed out after %ds" % timeout}
+    except OSError as e:
+        return {"command": cmd.display, "exit": -1, "stdout": "", "stderr": type(e).__name__}
+
+
+def check_commands(data):
+    """Reject a text snapshot that is not a short list of well-formed command entries."""
+    cmds = data.get("commands") if isinstance(data, dict) else None
+    if not isinstance(cmds, list) or not 0 < len(cmds) <= MAX_COMMANDS:
+        raise ValueError("commands must be a non-empty list of at most %d entries" % MAX_COMMANDS)
+    for c in cmds:
+        if not (isinstance(c, dict) and isinstance(c.get("command"), str)
+                and isinstance(c.get("stdout"), str) and isinstance(c.get("stderr"), str)
+                and isinstance(c.get("exit"), int) and not isinstance(c.get("exit"), bool)):
+            raise ValueError("malformed command entry")
+
+
+class TextCollector(Collector):
+    """Raw command output for an internal reader; the worker only validates and keeps it."""
+
+    def process(self, data, meta):
+        check_commands(data)
+        return ""
+
+
+class SinfoCollector(TextCollector):
+    name = "sinfo"
+
+    def fetch(self):
+        e = run_required(sinfo_command(), self.args.timeout)
+        return {"commands": [e]}, {"collected_at": time.time()}
+
+
+class QosCollector(TextCollector):
+    """QoS definitions (required), partition QoS restrictions and the configured accounts' associations."""
+    name = "qos"
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.fields = QOS_FIELDS
+        self.unsupported = None  # the rejected full-field run, kept so a reader falls back the same way
+
+    def fetch(self):
+        t = self.args.timeout
+        e = run_text(qos_command(self.fields), t)
+        if e["exit"] != 0 and self.fields == QOS_FIELDS and UNSUPPORTED_FIELD_RE.search(e["stderr"]):
+            self.unsupported, self.fields = e, QOS_BASIC_FIELDS
+            e = run_text(qos_command(self.fields), t)
+        if e["exit"] != 0:
+            raise RuntimeError("sacctmgr show qos exited %d: %s" % (e["exit"], e["stderr"][:300]))
+        cmds = ([self.unsupported] if self.unsupported else []) + [e, run_optional(partition_command(), t)]
+        accounts = getattr(self.args, "qos_accounts", None) or []
+        if accounts:
+            cmds.append(run_optional(assoc_command(accounts, getattr(self.args, "qos_slurm_cluster", "")), t))
+        return {"commands": cmds}, {"collected_at": time.time()}
+
+
+class WalletCollector(TextCollector):
+    """NCHC's `wallet <project>`: one project's SU balance."""
+    name = "wallet"
+
+    def fetch(self):
+        project = getattr(self.args, "wallet_project", "")
+        if not project:
+            raise ValueError("no --wallet-project set")
+        e = run_required(wallet_command(project), self.args.timeout)
+        return {"commands": [e]}, {"collected_at": time.time()}
+
+
+COLLECTORS = {c.name: c for c in (SqueueCollector, NodesCollector, SacctCollector, SdiagCollector, SshareCollector,
+                                  SinfoCollector, QosCollector, WalletCollector)}
+
+
+# --------------------------------------------------------------------------- #
+# Job Details: one on-demand `sacct -j <id>` that Canopy asks for through the worker.
+# The agent builds the command from {jobId, level} only; nobody else ever supplies command text.
+# The field lists are verbatim copies of Canopy's (src/lib/server/slurm/commands/sacct.ts, the
+# canonical copy); every result echoes the list it used so Canopy can detect drift.
+# --------------------------------------------------------------------------- #
+JOBDETAILS = "jobdetails"   # agent-only kind: a long-poll thread, not an interval collector
+# plain id, array task 123_4, het component 456+1; ASCII digits only (Python's \d is Unicode)
+JOB_ID_RE = re.compile(r"^[1-9][0-9]{0,9}(?:_[0-9]{1,7})?(?:\+[0-9]{1,3})?\Z")
+JOBDETAILS_FIELDS = {
+    "base": "JobID,User,Account,Partition,QOS,State,ExitCode,Submit,Start,End,Elapsed,ReqTRES,AllocTRES,"
+            "JobName",
+    "extended": "JobID,User,Account,Partition,QOS,State,ExitCode,Submit,Start,End,Elapsed,ReqTRES,AllocTRES,"
+                "NNodes,NCPUS,NodeList,Timelimit,CPUTimeRAW,TotalCPU,JobName",
+    "full": "JobID,User,Account,Partition,QOS,State,ExitCode,Submit,Start,End,Elapsed,ReqTRES,AllocTRES,"
+            "NNodes,NCPUS,NodeList,Timelimit,CPUTimeRAW,TotalCPU,Group,Cluster,Reservation,Priority,Eligible,"
+            "Suspended,DerivedExitCode,Reason,Constraints,ReqMem,ReqCPUS,ReqNodes,UserCPU,SystemCPU,AveCPU,"
+            "NTasks,MaxRSS,MaxRSSNode,MaxRSSTask,AveRSS,MaxVMSize,MaxDiskRead,MaxDiskWrite,ConsumedEnergyRaw,"
+            "TRESUsageInMax,TRESUsageInTot,TRESUsageOutTot,JobName",
+}
+JOBDETAILS_MAX_STDOUT = 1048576   # bytes, UTF-8
+JOBDETAILS_MAX_STDERR = 65536
+
+
+def valid_job_id(job_id):
+    return isinstance(job_id, str) and bool(JOB_ID_RE.match(job_id))
+
+
+def valid_level(level):
+    return isinstance(level, str) and level in JOBDETAILS_FIELDS
+
+
+def jobdetails_command(job_id, level):
+    """Canopy's sacct command for one job, as argv (no shell)."""
+    if not valid_job_id(job_id):
+        raise ValueError("invalid job id")
+    if not valid_level(level):
+        raise ValueError("invalid level")
+    fields = JOBDETAILS_FIELDS[level]
+    argv = ["sacct", "-n", "-P", "--noconvert", "-j", job_id, "-o", fields]
+    return Command("env TZ=UTC SLURM_TIME_FORMAT=standard " + " ".join(argv), argv,
+                   {"TZ": "UTC", "SLURM_TIME_FORMAT": "standard"})
+
+
+def cap_text(s, limit):
+    """s cut to at most limit UTF-8 bytes (on a character boundary), and whether it was cut."""
+    b = s.encode("utf-8", "replace")
+    if len(b) <= limit:
+        return s, False
+    return b[:limit].decode("utf-8", "ignore"), True
+
+
+def run_jobdetails(job_id, level, timeout):
+    """Run the Job Details sacct; its verbatim result. A timeout is a result, not an exception."""
+    cmd = jobdetails_command(job_id, level)
+    t0 = time.time()
+    res = {"jobId": job_id, "level": level, "fields": JOBDETAILS_FIELDS[level], "exit": None,
+           "stdout": "", "stderr": "", "timedOut": False, "truncated": False, "startedAt": t0}
+    try:
+        p = subprocess.run(cmd.argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                           env=dict(os.environ, **cmd.env))
+        res["exit"] = p.returncode
+        out, err = p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        res["timedOut"] = True
+        out, err = "", "timed out after %ds" % timeout
+    except OSError as e:
+        out, err = "", "could not run sacct: %s" % type(e).__name__
+    res["stdout"], cut_out = cap_text(out, JOBDETAILS_MAX_STDOUT)
+    res["stderr"], cut_err = cap_text(err, JOBDETAILS_MAX_STDERR)
+    res["truncated"] = cut_out or cut_err
+    res["finishedAt"] = time.time()
+    return res
 
 
 # --------------------------------------------------------------------------- #
@@ -753,6 +1042,16 @@ def add_fetch_args(p, collectors="squeue,nodes,sacct,sdiag,sshare"):
             help="seconds of history read by the first sacct window when there is no saved position")
     setting(p, "--sacct-accounts", "",
             help="only these Slurm accounts in sacct, comma-separated; empty = every account visible to you")
+    setting(p, "--sinfo-interval", 20, positive_int,
+            help="seconds between sinfo runs (slurmctld); at most Canopy's sinfo interval")
+    setting(p, "--qos-interval", 3600, positive_int,
+            help="seconds between QoS snapshots (sacctmgr show qos/assoc: slurmdbd; scontrol: slurmctld)")
+    setting(p, "--qos-accounts", "",
+            help="accounts whose associations the qos snapshot includes, comma-separated; empty = none")
+    setting(p, "--qos-slurm-cluster", "",
+            help="Slurm ClusterName that filters those associations; empty = no filter")
+    setting(p, "--wallet-interval", 600, positive_int, help="seconds between `wallet <project>` runs")
+    setting(p, "--wallet-project", "", help="NCHC project code for the wallet kind; empty = wallet off")
     setting(p, "--timeout", 60, positive_int, help="seconds before a Slurm command is killed")
 
 
@@ -762,16 +1061,21 @@ def add_process_args(p, user=""):
     setting(p, "--per-user", False, bool, help="per-user job metrics (one series set per user)")
     setting(p, "--per-account", False, bool, help="per-account job metrics")
     setting(p, "--per-node", False, bool, help="per-node metrics (about 8 series per node)")
+    setting(p, "--focus-accounts", "",
+            help="accounts that also get per-partition, per-reason and per-user metrics, comma-separated")
     setting(p, "--partitions", "", help="only these partitions in partition metrics, comma-separated; empty = all")
     setting(p, "--min-eff-runtime", 300, non_negative_int,
             help="seconds a job must run to enter the efficiency histograms")
     setting(p, "--job-db", "", help="SQLite file with one row per finished job; empty = off")
 
 
-def finish_args(p, a):
-    """Validate and normalize settings shared by every entry point."""
+def finish_args(p, a, extra=()):
+    """Validate and normalize settings shared by every entry point.
+
+    extra: names besides COLLECTORS this entry point accepts in --collectors (the agent's jobdetails).
+    """
     names = [x.strip() for x in getattr(a, "collectors", "").split(",") if x.strip()]
-    unknown = [n for n in names if n not in COLLECTORS]
+    unknown = [n for n in names if n not in COLLECTORS and n not in extra]
     if unknown:
         p.error("unknown collectors: %s" % ", ".join(unknown))
     a.collector_names = names
@@ -779,6 +1083,21 @@ def finish_args(p, a):
     if accounts and not ACCOUNTS_RE.match(accounts):
         p.error("--sacct-accounts must be comma-separated account names, got %r" % accounts)
     a.partitions = set(x for x in getattr(a, "partitions", "").split(",") if x)
+    focus = getattr(a, "focus_accounts", "") or ""
+    if focus and not ACCOUNTS_RE.match(focus):
+        p.error("--focus-accounts must be comma-separated account names, got %r" % focus)
+    a.focus_accounts = set(x.lower() for x in focus.split(",") if x)  # Slurm stores accounts lowercase
+    qos_accounts = [x.strip() for x in (getattr(a, "qos_accounts", "") or "").split(",") if x.strip()]
+    bad = [x for x in qos_accounts if not SLURM_NAME_RE.match(x)]
+    if bad:
+        p.error("--qos-accounts must be comma-separated account names, got %r" % bad[0])
+    a.qos_accounts = qos_accounts
+    cluster = getattr(a, "qos_slurm_cluster", "") or ""
+    if cluster and not SLURM_NAME_RE.match(cluster):
+        p.error("--qos-slurm-cluster must be a Slurm cluster name, got %r" % cluster)
+    project = getattr(a, "wallet_project", "") or ""
+    if project and not PROJECT_RE.match(project):
+        p.error("--wallet-project must be a project code (letters, digits, _ and -), got %r" % project)
     return a
 
 
