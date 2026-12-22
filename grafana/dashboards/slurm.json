@@ -21,9 +21,36 @@
     "list": []
   },
   "links": [],
-  "description": "Slurm cluster pushed by slurm-agent through slurm-worker.",
+  "description": "Slurm clusters pushed by slurm-agent through one slurm-worker per cluster.",
   "templating": {
     "list": [
+      {
+        "name": "cluster",
+        "label": "Cluster",
+        "type": "custom",
+        "description": "Slurm cluster. nano4 also matches series stored before the cluster label existed.",
+        "query": "nano4 : nano4|,f1 : f1",
+        "multi": false,
+        "includeAll": false,
+        "current": {
+          "selected": true,
+          "text": "nano4",
+          "value": "nano4|"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "nano4",
+            "value": "nano4|"
+          },
+          {
+            "selected": false,
+            "text": "f1",
+            "value": "f1"
+          }
+        ],
+        "hide": 0
+      },
       {
         "name": "account",
         "label": "Account",
@@ -33,10 +60,10 @@
           "uid": "prometheus"
         },
         "query": {
-          "query": "label_values(slurm_focus_jobs, account)",
+          "query": "label_values(slurm_focus_jobs{cluster=~\"$cluster\"}, account)",
           "refId": "account"
         },
-        "definition": "label_values(slurm_focus_jobs, account)",
+        "definition": "label_values(slurm_focus_jobs{cluster=~\"$cluster\"}, account)",
         "refresh": 2,
         "sort": 1,
         "multi": false,
@@ -54,10 +81,10 @@
           "uid": "prometheus"
         },
         "query": {
-          "query": "label_values(slurm_partition_gpus_total, partition)",
+          "query": "label_values(slurm_partition_gpus_total{cluster=~\"$cluster\"}, partition)",
           "refId": "partition"
         },
-        "definition": "label_values(slurm_partition_gpus_total, partition)",
+        "definition": "label_values(slurm_partition_gpus_total{cluster=~\"$cluster\"}, partition)",
         "refresh": 2,
         "sort": 1,
         "multi": true,
@@ -167,7 +194,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(up{job=\"slurm\"})",
+          "expr": "max(up{cluster=~\"$cluster\",job=\"slurm\"})",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -239,7 +266,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_exporter_collector_up)",
+          "expr": "sum(slurm_exporter_collector_up{cluster=~\"$cluster\"})",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -312,8 +339,8 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "time() - max(slurm_worker_last_ingest_timestamp_seconds{kind=\"squeue\"})",
-          "legendFormat": "__auto",
+          "expr": "time() - max by (cluster) (slurm_worker_last_ingest_timestamp_seconds{cluster=~\"$cluster\",kind=\"squeue\"})",
+          "legendFormat": "{{cluster}}",
           "range": false,
           "instant": true,
           "refId": "A"
@@ -385,7 +412,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "time() - slurm_exporter_sacct_window_end_timestamp_seconds",
+          "expr": "time() - slurm_exporter_sacct_window_end_timestamp_seconds{cluster=~\"$cluster\"}",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -454,7 +481,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(increase(slurm_worker_rejected_total[1h])) or vector(0)",
+          "expr": "sum(increase(slurm_worker_rejected_total{cluster=~\"$cluster\"}[1h])) or vector(0)",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -520,7 +547,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "slurm_my_fairshare",
+          "expr": "slurm_my_fairshare{cluster=~\"$cluster\"}",
           "legendFormat": "{{account}}",
           "range": false,
           "instant": true,
@@ -598,7 +625,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_focus_jobs{account=\"$account\",partition=~\"$partition\",state=\"RUNNING\"}) or vector(0)",
+          "expr": "sum(slurm_focus_jobs{cluster=~\"$cluster\",account=\"$account\",partition=~\"$partition\",state=\"RUNNING\"}) or vector(0)",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -663,7 +690,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_focus_jobs{account=\"$account\",partition=~\"$partition\",state=\"PENDING\"}) or vector(0)",
+          "expr": "sum(slurm_focus_jobs{cluster=~\"$cluster\",account=\"$account\",partition=~\"$partition\",state=\"PENDING\"}) or vector(0)",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -728,7 +755,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_focus_gpus{account=\"$account\",partition=~\"$partition\",state=\"RUNNING\"}) or vector(0)",
+          "expr": "sum(slurm_focus_gpus{cluster=~\"$cluster\",account=\"$account\",partition=~\"$partition\",state=\"RUNNING\"}) or vector(0)",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -793,7 +820,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_focus_gpus{account=\"$account\",partition=~\"$partition\",state=\"PENDING\"}) or vector(0)",
+          "expr": "sum(slurm_focus_gpus{cluster=~\"$cluster\",account=\"$account\",partition=~\"$partition\",state=\"PENDING\"}) or vector(0)",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -858,7 +885,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(slurm_focus_pending_wait_seconds_max{account=\"$account\"})",
+          "expr": "max(slurm_focus_pending_wait_seconds_max{cluster=~\"$cluster\",account=\"$account\"})",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -927,7 +954,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(slurm_account_fairshare_level{account=\"$account\"})",
+          "expr": "max(slurm_account_fairshare_level{cluster=~\"$cluster\",account=\"$account\"})",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -1033,7 +1060,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_focus_gpus{account=\"$account\",partition=~\"$partition\",state=\"RUNNING\"})",
+          "expr": "sum(slurm_focus_gpus{cluster=~\"$cluster\",account=\"$account\",partition=~\"$partition\",state=\"RUNNING\"})",
           "legendFormat": "Running",
           "range": true,
           "instant": false,
@@ -1045,7 +1072,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_focus_gpus{account=\"$account\",partition=~\"$partition\",state=\"PENDING\"})",
+          "expr": "sum(slurm_focus_gpus{cluster=~\"$cluster\",account=\"$account\",partition=~\"$partition\",state=\"PENDING\"})",
           "legendFormat": "Pending (requested)",
           "range": true,
           "instant": false,
@@ -1115,7 +1142,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (partition) (slurm_focus_gpus{account=\"$account\",partition=~\"$partition\",state=\"RUNNING\"}) > 0)",
+          "expr": "sort_desc(sum by (partition) (slurm_focus_gpus{cluster=~\"$cluster\",account=\"$account\",partition=~\"$partition\",state=\"RUNNING\"}) > 0)",
           "legendFormat": "{{partition}}",
           "range": false,
           "instant": true,
@@ -1186,7 +1213,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (reason) (slurm_focus_pending_reason{account=\"$account\"}))",
+          "expr": "sort_desc(sum by (reason) (slurm_focus_pending_reason{cluster=~\"$cluster\",account=\"$account\"}))",
           "legendFormat": "{{reason}}",
           "range": false,
           "instant": true,
@@ -1257,7 +1284,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (user) (slurm_focus_user_gpus{account=\"$account\",state=\"RUNNING\"}) > 0)",
+          "expr": "sort_desc(sum by (user) (slurm_focus_user_gpus{cluster=~\"$cluster\",account=\"$account\",state=\"RUNNING\"}) > 0)",
           "legendFormat": "{{user}}",
           "range": false,
           "instant": true,
@@ -1328,7 +1355,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (user) (slurm_focus_user_gpus{account=\"$account\",state=\"PENDING\"}) > 0)",
+          "expr": "sort_desc(sum by (user) (slurm_focus_user_gpus{cluster=~\"$cluster\",account=\"$account\",state=\"PENDING\"}) > 0)",
           "legendFormat": "{{user}}",
           "range": false,
           "instant": true,
@@ -1399,7 +1426,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (user) (increase(slurm_sacct_focus_user_gpu_seconds_total{account=\"$account\"}[$__range])) / 3600 > 0)",
+          "expr": "sort_desc(sum by (user) (increase(slurm_sacct_focus_user_gpu_seconds_total{cluster=~\"$cluster\",account=\"$account\"}[$__range])) / 3600 > 0)",
           "legendFormat": "{{user}}",
           "range": false,
           "instant": true,
@@ -1517,7 +1544,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_jobs{partition=~\"$partition\",state=\"RUNNING\"})",
+          "expr": "sum(slurm_jobs{cluster=~\"$cluster\",partition=~\"$partition\",state=\"RUNNING\"})",
           "legendFormat": "Running",
           "range": true,
           "instant": false,
@@ -1529,7 +1556,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_jobs{partition=~\"$partition\",state=\"PENDING\"})",
+          "expr": "sum(slurm_jobs{cluster=~\"$cluster\",partition=~\"$partition\",state=\"PENDING\"})",
           "legendFormat": "Pending",
           "range": true,
           "instant": false,
@@ -1600,7 +1627,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(slurm_jobs_pending_wait_seconds_max{partition=~\"$partition\"})",
+          "expr": "max(slurm_jobs_pending_wait_seconds_max{cluster=~\"$cluster\",partition=~\"$partition\"})",
           "legendFormat": "Longest wait",
           "range": true,
           "instant": false,
@@ -1670,7 +1697,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (reason) (slurm_jobs_pending_reason{partition=~\"$partition\"}))",
+          "expr": "sort_desc(sum by (reason) (slurm_jobs_pending_reason{cluster=~\"$cluster\",partition=~\"$partition\"}))",
           "legendFormat": "{{reason}}",
           "range": false,
           "instant": true,
@@ -1740,7 +1767,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (partition) (slurm_jobs{partition=~\"$partition\",state=\"PENDING\"}) > 0)",
+          "expr": "sort_desc(sum by (partition) (slurm_jobs{cluster=~\"$cluster\",partition=~\"$partition\",state=\"PENDING\"}) > 0)",
           "legendFormat": "{{partition}}",
           "range": false,
           "instant": true,
@@ -1810,7 +1837,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (partition) (slurm_jobs{partition=~\"$partition\",state=\"RUNNING\"}) > 0)",
+          "expr": "sort_desc(sum by (partition) (slurm_jobs{cluster=~\"$cluster\",partition=~\"$partition\",state=\"RUNNING\"}) > 0)",
           "legendFormat": "{{partition}}",
           "range": false,
           "instant": true,
@@ -1881,7 +1908,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "topk(10, sum by (account) (slurm_account_gpus{state=\"RUNNING\"}) > 0)",
+          "expr": "topk(10, sum by (account) (slurm_account_gpus{cluster=~\"$cluster\",state=\"RUNNING\"}) > 0)",
           "legendFormat": "{{account}}",
           "range": false,
           "instant": true,
@@ -2013,7 +2040,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "slurm_cluster_gpus_alloc",
+          "expr": "slurm_cluster_gpus_alloc{cluster=~\"$cluster\"}",
           "legendFormat": "Allocated",
           "range": true,
           "instant": false,
@@ -2025,7 +2052,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "slurm_cluster_gpus_total",
+          "expr": "slurm_cluster_gpus_total{cluster=~\"$cluster\"}",
           "legendFormat": "Total",
           "range": true,
           "instant": false,
@@ -2095,7 +2122,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (partition) (slurm_partition_gpus_alloc{partition=~\"$partition\"}) / (sum by (partition) (slurm_partition_gpus_total{partition=~\"$partition\"}) > 0))",
+          "expr": "sort_desc(sum by (partition) (slurm_partition_gpus_alloc{cluster=~\"$cluster\",partition=~\"$partition\"}) / (sum by (partition) (slurm_partition_gpus_total{cluster=~\"$cluster\",partition=~\"$partition\"}) > 0))",
           "legendFormat": "{{partition}}",
           "range": false,
           "instant": true,
@@ -2165,7 +2192,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (partition) (slurm_partition_gpus_idle{partition=~\"$partition\"}) > 0)",
+          "expr": "sort_desc(sum by (partition) (slurm_partition_gpus_idle{cluster=~\"$cluster\",partition=~\"$partition\"}) > 0)",
           "legendFormat": "{{partition}}",
           "range": false,
           "instant": true,
@@ -2235,7 +2262,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (state) (slurm_nodes))",
+          "expr": "sort_desc(sum by (state) (slurm_nodes{cluster=~\"$cluster\"}))",
           "legendFormat": "{{state}}",
           "range": false,
           "instant": true,
@@ -2305,7 +2332,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sort_desc(sum by (flag) (slurm_nodes_flag))",
+          "expr": "sort_desc(sum by (flag) (slurm_nodes_flag{cluster=~\"$cluster\"}))",
           "legendFormat": "{{flag}}",
           "range": false,
           "instant": true,
@@ -2373,7 +2400,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_nodes{state=\"DOWN\"}) or vector(0)",
+          "expr": "sum(slurm_nodes{cluster=~\"$cluster\",state=\"DOWN\"}) or vector(0)",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -2441,7 +2468,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(slurm_nodes_flag{flag=~\"DRAIN.*\"}) or vector(0)",
+          "expr": "sum(slurm_nodes_flag{cluster=~\"$cluster\",flag=~\"DRAIN.*\"}) or vector(0)",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,
@@ -2574,7 +2601,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(increase(slurm_sacct_jobs_finished_total{partition=~\"$partition\",state=\"COMPLETED\"}[1h]))",
+          "expr": "sum(increase(slurm_sacct_jobs_finished_total{cluster=~\"$cluster\",partition=~\"$partition\",state=\"COMPLETED\"}[1h]))",
           "legendFormat": "Completed",
           "range": true,
           "instant": false,
@@ -2586,7 +2613,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(increase(slurm_sacct_jobs_finished_total{partition=~\"$partition\",state=~\"FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE|PREEMPTED\"}[1h]))",
+          "expr": "sum(increase(slurm_sacct_jobs_finished_total{cluster=~\"$cluster\",partition=~\"$partition\",state=~\"FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE|PREEMPTED\"}[1h]))",
           "legendFormat": "Failed, timeout, OOM",
           "range": true,
           "instant": false,
@@ -2598,7 +2625,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(increase(slurm_sacct_jobs_finished_total{partition=~\"$partition\",state=\"CANCELLED\"}[1h]))",
+          "expr": "sum(increase(slurm_sacct_jobs_finished_total{cluster=~\"$cluster\",partition=~\"$partition\",state=\"CANCELLED\"}[1h]))",
           "legendFormat": "Cancelled",
           "range": true,
           "instant": false,
@@ -2704,7 +2731,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(slurm_sacct_job_wait_seconds_bucket{partition=~\"$partition\"}[1h])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(slurm_sacct_job_wait_seconds_bucket{cluster=~\"$cluster\",partition=~\"$partition\"}[1h])))",
           "legendFormat": "Median",
           "range": true,
           "instant": false,
@@ -2716,7 +2743,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(slurm_sacct_job_wait_seconds_bucket{partition=~\"$partition\"}[1h])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(slurm_sacct_job_wait_seconds_bucket{cluster=~\"$cluster\",partition=~\"$partition\"}[1h])))",
           "legendFormat": "90th percentile",
           "range": true,
           "instant": false,
@@ -2822,7 +2849,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(slurm_sacct_job_cpu_efficiency_bucket{partition=~\"$partition\"}[1h])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(slurm_sacct_job_cpu_efficiency_bucket{cluster=~\"$cluster\",partition=~\"$partition\"}[1h])))",
           "legendFormat": "CPU",
           "range": true,
           "instant": false,
@@ -2834,7 +2861,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(slurm_sacct_job_mem_efficiency_bucket{partition=~\"$partition\"}[1h])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(slurm_sacct_job_mem_efficiency_bucket{cluster=~\"$cluster\",partition=~\"$partition\"}[1h])))",
           "legendFormat": "Memory",
           "range": true,
           "instant": false,
@@ -2906,7 +2933,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(increase(slurm_sacct_gpu_alloc_seconds_total{partition=~\"$partition\"}[1h])) / 3600",
+          "expr": "sum(increase(slurm_sacct_gpu_alloc_seconds_total{cluster=~\"$cluster\",partition=~\"$partition\"}[1h])) / 3600",
           "legendFormat": "GPU-hours",
           "range": true,
           "instant": false,
@@ -2977,7 +3004,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "topk(10, sum by (account) (increase(slurm_sacct_account_gpu_seconds_total[$__range])) / 3600 > 0)",
+          "expr": "topk(10, sum by (account) (increase(slurm_sacct_account_gpu_seconds_total{cluster=~\"$cluster\"}[$__range])) / 3600 > 0)",
           "legendFormat": "{{account}}",
           "range": false,
           "instant": true,
@@ -3095,7 +3122,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "slurm_sdiag_schedule_cycle_mean / 1e6",
+          "expr": "slurm_sdiag_schedule_cycle_mean{cluster=~\"$cluster\"} / 1e6",
           "legendFormat": "Mean",
           "range": true,
           "instant": false,
@@ -3107,7 +3134,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "slurm_sdiag_schedule_cycle_last / 1e6",
+          "expr": "slurm_sdiag_schedule_cycle_last{cluster=~\"$cluster\"} / 1e6",
           "legendFormat": "Last",
           "range": true,
           "instant": false,
@@ -3212,7 +3239,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "slurm_sdiag_bf_cycle_mean / 1e6",
+          "expr": "slurm_sdiag_bf_cycle_mean{cluster=~\"$cluster\"} / 1e6",
           "legendFormat": "Mean",
           "range": true,
           "instant": false,
@@ -3224,7 +3251,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "slurm_sdiag_bf_cycle_last / 1e6",
+          "expr": "slurm_sdiag_bf_cycle_last{cluster=~\"$cluster\"} / 1e6",
           "legendFormat": "Last",
           "range": true,
           "instant": false,
@@ -3294,7 +3321,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "topk(10, rate(slurm_rpc_count_total[5m]))",
+          "expr": "topk(10, rate(slurm_rpc_count_total{cluster=~\"$cluster\"}[5m]))",
           "legendFormat": "{{type}}",
           "range": false,
           "instant": true,
