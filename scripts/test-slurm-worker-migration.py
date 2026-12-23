@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Start slurm-worker images on an old jobs.db under the production container settings.
 
-Builds throwaway images from refs of this repository, seeds scratch volumes with a jobs.db in the
-layout of --seed-ref (synthetic wide rows, or a copy of a real file), and starts each image the
+Builds throwaway images from refs of this repository, seeds scratch directories with a jobs.db in
+the layout of --seed-ref (synthetic wide rows, or a copy of a real file), and starts each image the
 way docker-compose.yaml starts slurm-worker: read-only root, image user, compose's cap_drop /
-cap_add / security_opt / memory and pids limits, only a scratch volume at /data, --network none.
-Each image runs once without and once with a tmpfs at /tmp.
+cap_add / security_opt / memory and pids limits, --network none, and only a bind-mounted scratch
+directory at /data. Each image runs once without and once with a tmpfs at /tmp. Every container
+is capped at 1 GiB of memory and one CPU.
+
+It uses no docker volumes: scratch data lives in subdirectories of --work-dir (owned by the caller,
+mode 0700), each made writable for the image user. Files in them belong to the image user; at the
+end a throwaway container running as that user empties each subdirectory and the caller removes it.
 
 It prints only counts, MAX(seq), quick_check, start time, peak memory and the worker's job-db and
-error log lines, never row contents or tokens. Every container, volume and image tag it creates
-is named slurmmig-<run id>-... and removed at the end. It refuses production names and paths.
+error log lines, never row contents or tokens. Every container, image tag and scratch directory it
+creates is named slurmmig-<run id>-... and removed at the end. It refuses production names and paths.
 
 Run from a checkout of this repository on a host with docker:
-  python3 scripts/test-slurm-worker-migration.py \
-      --seed-ref 3c88634 --image proof=3918bdd --image candidate=<PR head> \
+  python3 scripts/test-slurm-worker-migration.py --work-dir <empty private dir> \
+      --seed-ref 3c88634 --image proof=3918bdd --image candidate=<head> \
       --rows 31000 --rows 500000 [--real-db /path/to/COPY/of/jobs.db]
 """
 import argparse
@@ -28,6 +33,7 @@ import time
 
 PROD_CONTAINERS = {"slurm-worker", "slurm-worker-f1"}
 PROD_VOLUMES = {"slurm-worker-data", "slurm-worker-f1-data"}
+PROD_PATHS = ("/var/lib/docker", "/var/lib/containerd")
 PROD_IMAGES = {"slurm-worker:local", "slurm-worker"}
 TMPFS_DEFAULT = "/tmp:rw,size=256m,mode=1777"
 # Cap on what every test container may use on the host it runs on (production has no limit). A
@@ -86,21 +92,61 @@ print(json.dumps(out))
 """
 
 
-def docker(*args, check=True, capture=True, input=None):
+def docker(*args, check=True, input=None):
     cmd = ["docker", *args]
     if DRY:
-        print("  [dry-run] " + " ".join(a if len(a) < 120 else a[:117] + "..." for a in cmd))
+        print("  [dry-run] " + " ".join(a if len(a) < 140 else a[:137] + "..." for a in cmd))
         return ""
-    r = subprocess.run(cmd, input=input, capture_output=capture, text=True)
+    r = subprocess.run(cmd, input=input, capture_output=True, text=input is None or isinstance(input, str))
+    out, err = r.stdout, r.stderr
+    if isinstance(out, bytes):
+        out, err = out.decode(errors="replace"), err.decode(errors="replace")
     if check and r.returncode != 0:
-        raise RuntimeError("docker %s failed: %s" % (args[0], (r.stderr or "").strip()[-400:]))
-    return (r.stdout or "").strip()
+        raise RuntimeError("docker %s failed: %s" % (args[0], (err or "").strip()[-400:]))
+    return (out or "").strip()
+
+
+def bind(path, ro=False):
+    return ["--mount", "type=bind,src=%s,dst=/data%s" % (path, ",readonly" if ro else "")]
+
+
+def filesystem(path):
+    """(mount point, filesystem type) of the mount that holds path, from /proc/self/mountinfo."""
+    best = ("?", "?")
+    try:
+        for line in open("/proc/self/mountinfo"):
+            parts = line.split()
+            mnt, fstype = parts[4], parts[parts.index("-") + 1]
+            mnt = mnt.replace("\\040", " ")
+            if (path == mnt or path.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best[0]):
+                best = (mnt, fstype)
+    except OSError:
+        pass
+    return best
+
+
+def check_work_dir(path):
+    real = os.path.realpath(path)
+    if not os.path.isdir(real):
+        sys.exit("--work-dir %s must be an existing directory" % path)
+    st = os.stat(real)
+    if st.st_uid != os.getuid():
+        sys.exit("--work-dir %s must be owned by you (uid %d), not uid %d" % (path, os.getuid(), st.st_uid))
+    if st.st_mode & 0o777 != 0o700:
+        sys.exit("--work-dir %s must have mode 0700, not %04o" % (path, st.st_mode & 0o777))
+    if real == "/" or any(real == p or real.startswith(p + "/") for p in PROD_PATHS):
+        sys.exit("refusing --work-dir %s: inside docker's storage" % path)
+    if any(name in real.split("/") for name in PROD_VOLUMES | PROD_CONTAINERS):
+        sys.exit("refusing --work-dir %s: path names a production volume or container" % path)
+    return real
 
 
 class Run:
-    def __init__(self):
+    def __init__(self, work, img_user="10001"):
         self.id = "slurmmig-" + secrets.token_hex(4)
-        self.containers, self.volumes, self.images = [], [], []
+        self.work = work
+        self.containers, self.images, self.dirs = [], [], []
+        self.cleaner = None  # an image to empty scratch directories with, as the image user
 
     def name(self, *parts):
         n = "-".join([self.id, *parts])
@@ -109,23 +155,42 @@ class Run:
                 sys.exit("refusing production name %s" % n)
         return n
 
-    def volume(self, *parts):
-        v = self.name(*parts)
-        if not DRY and subprocess.run(["docker", "volume", "inspect", v], capture_output=True).returncode == 0:
-            sys.exit("volume %s already exists; refusing to reuse it" % v)
-        docker("volume", "create", v)
-        self.volumes.append(v)
-        return v
+    def scratch(self, *parts):
+        """A new scratch directory the image user can write: the caller owns it, mode 0777."""
+        d = os.path.join(self.work, self.name(*parts))
+        os.mkdir(d)
+        os.chmod(d, 0o777)  # mkdir's mode is cut by the umask
+        self.dirs.append(d)
+        return d
+
+    def empty_and_remove(self, d):
+        """Empty d from a throwaway container as the image user, then remove it as the caller."""
+        if d not in self.dirs:
+            return
+        if self.cleaner and os.listdir(d):
+            c = self.name("clean", os.path.basename(d)[len(self.id) + 1:])
+            self.containers.append(c)
+            docker("run", "--rm", "--name", c, *TEST_LIMITS, "--network", "none", "--read-only", *bind(d),
+                   "--entrypoint", "find", self.cleaner, "/data", "-mindepth", "1", "-delete", check=False)
+        try:
+            for f in os.listdir(d):  # whatever is left directly in it is the caller's to delete
+                os.remove(os.path.join(d, f))
+            os.rmdir(d)
+            self.dirs.remove(d)
+        except OSError as e:
+            print("   left behind: %s (%s)" % (d, e.strerror))
 
     def cleanup(self):
+        for d in list(self.dirs):
+            self.empty_and_remove(d)
         for c in self.containers:
-            docker("rm", "-f", c, check=False)
-        for v in self.volumes:
-            docker("volume", "rm", "-f", v, check=False)
+            if not DRY and subprocess.run(["docker", "inspect", c], capture_output=True).returncode == 0:
+                docker("rm", "-f", c, check=False)
         for i in self.images:
             docker("image", "rm", i, check=False)
-        print("cleanup: removed %d containers, %d volumes, %d image tags"
-              % (len(self.containers), len(self.volumes), len(self.images)))
+        left = [d for d in self.dirs if os.path.exists(d)]
+        print("cleanup: %d image tags removed, %d containers checked, scratch directories left: %s"
+              % (len(self.images), len(self.containers), ", ".join(left) or "none"))
 
 
 def git_tree(ref, sub, dest):
@@ -144,7 +209,7 @@ def compose_settings(ref, tmp):
 
 
 def run_flags(svc, tmpfs):
-    """docker run flags equal to the compose service's, except /data and --network none."""
+    """docker run flags equal to the compose service's, except /data, --network none and the cap."""
     f = []
     if svc.get("read_only"):
         f.append("--read-only")
@@ -167,6 +232,8 @@ def run_flags(svc, tmpfs):
         spec = svc.get("tmpfs")
         for t in ([spec] if isinstance(spec, str) else spec) or [TMPFS_DEFAULT]:
             f += ["--tmpfs", t]
+    if svc.get("volumes") and any(v.get("target") != "/data" for v in svc["volumes"]):
+        sys.exit("compose mounts more than /data on slurm-worker; extend this script first")
     env = dict(svc.get("environment") or {})
     env.update(SLURM_INGEST_TOKEN=secrets.token_hex(32), SLURM_INGEST_SNAPSHOT_TOKEN=secrets.token_hex(32),
                SLURM_INGEST_JOB_DB="/data/jobs.db")
@@ -184,32 +251,49 @@ def build(run, ref, label, tmp):
     tag = run.name(label) + ":test"
     docker("build", "-q", "-t", tag, os.path.join(d, "slurm-worker"))
     run.images.append(tag)
+    if not DRY:
+        vols = docker("image", "inspect", "-f", "{{json .Config.Volumes}}", tag)
+        if vols not in ("null", "{}", ""):
+            sys.exit("image %s declares VOLUME %s, which would create anonymous volumes; refusing" % (tag, vols))
+        user = docker("image", "inspect", "-f", "{{.Config.User}}", tag)
+        print("built %s from %s: image user %s, declares no VOLUME" % (tag, ref, user or "root"))
     return tag
 
 
 def seed_synthetic(run, seed_img, rows):
-    v = run.volume("seed", str(rows))
+    d = run.scratch("seed", str(rows))
     t0 = time.time()
-    docker("run", "--rm", *TEST_LIMITS, "--network", "none", "--tmpfs", TMPFS_DEFAULT, "-i", "-v", v + ":/data",
-           seed_img, "python3", "-", str(rows), input=SEED)
+    run.containers.append(run.name("seeding", str(rows)))
+    docker("run", "--rm", "--name", run.name("seeding", str(rows)), *TEST_LIMITS, "--network", "none",
+           "--read-only", "--tmpfs", TMPFS_DEFAULT, "-i", *bind(d), seed_img, "python3", "-", str(rows), input=SEED)
     print("seeded %d synthetic rows in %.1fs" % (rows, time.time() - t0))
-    return v
+    return d
 
 
-def seed_copy(run, seed_img, path):
+def check_real_db(path):
     real = os.path.realpath(path)
-    if real.startswith("/var/lib/docker") or os.path.basename(os.path.dirname(real)) in PROD_VOLUMES:
+    if any(real.startswith(p + "/") for p in PROD_PATHS) or \
+            any(name in real.split("/") for name in PROD_VOLUMES | PROD_CONTAINERS):
         sys.exit("refusing %s: give a copy outside docker's storage, not a production volume" % path)
     if not os.path.isfile(real):
         sys.exit("no such file: %s" % path)
-    v = run.volume("seed", "copy")
-    with open(real, "rb") as f:
-        data = f.read()
+    return real
+
+
+def seed_copy(run, seed_img, real):
+    d = run.scratch("seed", "copy")
+    size = os.path.getsize(real)
     if not DRY:
-        subprocess.run(["docker", "run", "--rm", *TEST_LIMITS, "--network", "none", "-i", "-v", v + ":/data", seed_img,
-                        "sh", "-c", "cat > /data/jobs.db && chmod 600 /data/jobs.db"], input=data, check=True)
-    print("copied the given jobs.db copy (%d bytes) into a scratch volume" % len(data))
-    return v
+        # piped in, so the original keeps its mode; the image user writes its own 0600 file
+        run.containers.append(run.name("seeding", "copy"))
+        with open(real, "rb") as f:
+            r = subprocess.run(["docker", "run", "--rm", "--name", run.name("seeding", "copy"), *TEST_LIMITS,
+                                "--network", "none", "--read-only", "-i", *bind(d), "--entrypoint", "sh", seed_img,
+                                "-c", "umask 077 && cat > /data/jobs.db"], stdin=f, capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError("copying the given jobs.db failed: %s" % r.stderr.decode(errors="replace")[-300:])
+    print("copied the given jobs.db copy (%d bytes) into a scratch directory, mode 0600 for the image user" % size)
+    return d
 
 
 def container_logs(container):
@@ -222,25 +306,29 @@ def inspect(container):
     return json.loads(out) if out else {}
 
 
-def seed_stats(run, seed_img, vol):
-    c = run.name("stat", vol.rsplit("-", 1)[-1])
+def seed_stats(run, seed_img, d):
+    c = run.name("stat", os.path.basename(d)[len(run.id) + 1:])
     run.containers.append(c)
-    docker("run", "-d", "--name", c, *TEST_LIMITS, "--network", "none", "--read-only", "-v", vol + ":/data:ro",
-           seed_img, "sleep", "600")
+    docker("run", "-d", "--name", c, *TEST_LIMITS, "--network", "none", "--read-only", *bind(d, ro=True),
+           "--entrypoint", "sleep", seed_img, "600")
     s = inspect(c)
     docker("rm", "-f", c, check=False)
     return s
 
 
-def trial(run, img_label, img, seed_vol, data_label, svc, tmpfs):
+def trial(run, img_label, img, seed_dir, data_label, svc, tmpfs):
     tag = "%s %s tmpfs=%s" % (img_label, data_label, "on" if tmpfs else "off")
-    vol = run.volume(img_label, data_label, "t" if tmpfs else "n")
-    docker("run", "--rm", *TEST_LIMITS, "--network", "none", "-v", seed_vol + ":/src:ro", "-v", vol + ":/data", img,
-           "sh", "-c", "cp /src/jobs.db /data/jobs.db && chmod 600 /data/jobs.db")
-    c = run.name(img_label, data_label, "t" if tmpfs else "n", "run")
+    suffix = "t" if tmpfs else "n"
+    d = run.scratch(img_label, data_label, suffix)
+    # copied as the image user: the seed file is 0600 or 0644 for that user, the copy 0600
+    run.containers.append(run.name("copy", img_label, data_label, suffix))
+    docker("run", "--rm", "--name", run.name("copy", img_label, data_label, suffix), *TEST_LIMITS,
+           "--network", "none", "--read-only", "--mount", "type=bind,src=%s,dst=/src,readonly" % seed_dir, *bind(d),
+           "--entrypoint", "sh", img, "-c", "umask 077 && cp /src/jobs.db /data/jobs.db")
+    c = run.name(img_label, data_label, suffix, "run")
     run.containers.append(c)
     t0 = time.time()
-    docker("run", "-d", "--name", c, "--network", "none", "-v", vol + ":/data", *run_flags(svc, tmpfs), img)
+    docker("run", "-d", "--name", c, "--network", "none", *bind(d), *run_flags(svc, tmpfs), img)
     started, state = False, "?"
     while not DRY and time.time() - t0 < START_TIMEOUT:
         if "ingest on " in container_logs(c):
@@ -263,39 +351,48 @@ def trial(run, img_label, img, seed_vol, data_label, svc, tmpfs):
         print("   rows %(rows)s  max(seq) %(max_seq)s  quick_check %(quick_check)s  key %(key)s  "
               "bytes %(bytes)s  peak memory MB %(peak_memory_mb)s" % res)
     docker("rm", "-f", c, check=False)
-    docker("volume", "rm", "-f", vol, check=False)
+    if not DRY:
+        print("   files left by the run: %s" % ", ".join(sorted(os.listdir(d))))
+    run.empty_and_remove(d)
     return started, res
 
 
 def main():
-    global DRY
+    global DRY, ENV_DIR
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--work-dir", required=True,
+                   help="existing directory owned by you, mode 0700, for the bind-mounted scratch directories")
     p.add_argument("--seed-ref", required=True, help="ref whose worker writes the starting jobs.db (the deployed one)")
     p.add_argument("--image", action="append", required=True, metavar="LABEL=REF",
                    help="image to test, built from slurm-worker/ at REF; repeat (e.g. proof=..., candidate=...)")
     p.add_argument("--compose-ref", help="ref whose docker-compose.yaml gives the run flags (default: each image's ref)")
     p.add_argument("--rows", action="append", type=int, default=[], help="synthetic row count; repeat")
-    p.add_argument("--real-db", help="path to a COPY of a real jobs.db (never the live file)")
+    p.add_argument("--real-db", help="path to a COPY of a real jobs.db (never the live file); read, never changed")
     p.add_argument("--dry-run", action="store_true", help="print the docker commands only")
     a = p.parse_args()
     DRY = a.dry_run
     if not a.rows and not a.real_db:
         p.error("give --rows and/or --real-db")
+    work = check_work_dir(a.work_dir)
+    real_db = check_real_db(a.real_db) if a.real_db else None
     images = [x.split("=", 1) for x in a.image]
-    run = Run()
+    run = Run(work)
     tmp = tempfile.mkdtemp(prefix="slurmmig-")
-    global ENV_DIR
     ENV_DIR = tmp
     summary = []
     try:
+        mnt, fstype = filesystem(work)
         print("run id %s; every test container runs with %s" % (run.id, " ".join(TEST_LIMITS)))
+        print("/data is a bind mount of a subdirectory of %s (filesystem %s, mounted at %s); no docker volumes"
+              % (work, fstype, mnt))
         seed_img = build(run, a.seed_ref, "seed", tmp)
+        run.cleaner = seed_img
         built = [(label, ref, build(run, ref, label, tmp)) for label, ref in images]
         datasets = [("rows%d" % n, seed_synthetic(run, seed_img, n)) for n in a.rows]
-        if a.real_db:
-            datasets.append(("copy", seed_copy(run, seed_img, a.real_db)))
-        for data_label, seed_vol in datasets:
-            before = {} if DRY else seed_stats(run, seed_img, seed_vol)
+        if real_db:
+            datasets.append(("copy", seed_copy(run, seed_img, real_db)))
+        for data_label, seed_dir in datasets:
+            before = {} if DRY else seed_stats(run, seed_img, seed_dir)
             print("\n#### dataset %s: before rows %s  max(seq) %s  quick_check %s  key %s  bytes %s" % (
                 data_label, before.get("rows"), before.get("max_seq"), before.get("quick_check"),
                 before.get("key"), before.get("bytes")))
@@ -303,11 +400,12 @@ def main():
                 ctmp = tempfile.mkdtemp(dir=tmp)
                 svc = compose_settings(a.compose_ref or ref, ctmp)
                 for tmpfs in (False, True):
-                    started, res = trial(run, label, img, seed_vol, data_label, svc, tmpfs)
+                    started, res = trial(run, label, img, seed_dir, data_label, svc, tmpfs)
                     same = bool(res) and res.get("rows") == before.get("rows") and \
                         (before.get("max_seq") is None or res.get("max_seq") == before.get("max_seq")) and \
                         res.get("quick_check") == "ok"
                     summary.append((label, data_label, tmpfs, started, same))
+            run.empty_and_remove(seed_dir)
         print("\n#### summary (PASS = started, same rows and MAX(seq) as before, quick_check ok)")
         for label, data_label, tmpfs, started, same in summary:
             print("  %-10s %-10s tmpfs=%-3s %s" % (label, data_label, "on" if tmpfs else "off",
