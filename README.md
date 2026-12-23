@@ -14,7 +14,7 @@ A Docker Compose stack for host and process metrics, optional GPU and vLLM metri
 | **process-exporter** | `http://process-exporter:9256/metrics` (Compose network only) | Host process groups: CPU, memory, disk I/O, threads, and file descriptors |
 | **Loki** (logs enabled only) | `http://loki:3100` (Compose network only) | Local log storage; provisioned automatically in Grafana when enabled |
 | **Grafana Alloy** (logs enabled only) | Compose service only | Reads vLLM systemd journal entries and sends them to Loki |
-| **slurm-worker** | `http://slurm-worker:9343/metrics` (Compose network only); ingest on `9342` | Slurm queue, node, accounting, and scheduler metrics pushed from cluster login nodes |
+| **slurm-worker**, **slurm-worker-f1** | `http://slurm-worker:9343/metrics`, `http://slurm-worker-f1:9343/metrics` (Compose network only); ingest on `9342` | Slurm queue, node, accounting, and scheduler metrics pushed from cluster login nodes |
 | **Storage initialization** | No endpoint; exits after setup | Prepares data directory ownership before storage services start |
 
 *Note: All services use the isolated Compose bridge network. Only Grafana and Prometheus publish ports, both on host loopback. Exporters, Loki, and Alloy are reachable only by other services in the Compose network.*
@@ -237,18 +237,19 @@ login node agent --HTTPS POST /slurm/ingest--> Cloudflare Tunnel --> Traefik -->
 - **Data**: pushed data includes user names, accounts, job names, working directories, and submit lines of every job visible on the cluster (batch scripts are removed by the agent). Treat `/metrics` and the job database as internal.
 - **Accounting history**: one row per finished job (wait, runtime, allocated CPUs/GPUs, CPU and memory efficiency, disk I/O) is stored in SQLite in the `slurm-worker-data` volume at `/data/jobs.db`.
 - **Staleness**: queue and node snapshots older than 5 minutes are dropped instead of being shown as current. `sacct` metrics are counters and histograms; use `rate()` / `increase()`.
+- **Several clusters**: each Slurm cluster has its own worker, because a worker keeps one snapshot per kind, one job database keyed by job ID and one Job Details queue. `slurm-worker` serves nano4 at `/slurm`; `slurm-worker-f1` serves NCHC F1 at `/slurm-f1/ingest` and `/slurm-f1/jobdetails/pending` (route both to its port `9342`), with its own `SLURM_WORKER_F1_*` settings, tokens and `slurm-worker-f1-data` volume. Prometheus adds a `cluster` label (`nano4`, `f1`) to each worker's series. Series stored before the label existed have no `cluster` label: match them together with the new nano4 series with `cluster=~"nano4|"`, which the dashboard's **Cluster** variable does for nano4. Canopy reads F1 snapshots and Job Details from `http://slurm-worker-f1:9343` with the F1 snapshot token.
 
 For an existing deployment, build and start the new service and restart Prometheus to load the added scrape job:
 
 ```bash
-docker compose up -d --build slurm-worker
+docker compose up -d --build slurm-worker slurm-worker-f1
 docker compose restart prometheus
 ```
 
 Verify collection in Prometheus with:
 
 ```promql
-up{job="slurm"}
+up{job="slurm"}  # one series per cluster
 slurm_exporter_collector_up
 time() - slurm_worker_last_ingest_timestamp_seconds
 sum by (partition, state) (slurm_jobs)
@@ -256,7 +257,7 @@ slurm_partition_gpus_alloc / slurm_partition_gpus_total
 histogram_quantile(0.9, sum by (le, partition) (rate(slurm_sacct_job_wait_seconds_bucket[6h])))
 ```
 
-Open Grafana's **Slurm** dashboard and optionally narrow the **Partition** list. It shows pipeline health (worker scrape, collectors, time since the last push, `sacct` lag, rejected pushes, fair-share), the queue (running and pending jobs, pending reasons, longest wait), GPU and node allocation, finished jobs of the monitored accounts (outcomes, queue wait, CPU and memory efficiency, GPU-hours), and slurmctld scheduler statistics. **Cluster GPUs** counts each node once and ignores the partition filter; partitions can share nodes, so per-partition panels count a shared node in each of its partitions. **Longest pending wait** covers only jobs pending for `Priority` or `Resources`, measured from eligible time: held, dependency, and QOS- or account-limited jobs can wait indefinitely. Finished-job panels lag by the agent's `sacct` delay (10 minutes by default), and their counters restart from zero when `slurm-worker` restarts; `increase()` handles the reset. Per-account panels are empty when `SLURM_WORKER_PER_ACCOUNT=0`. **My fair-share** needs `SLURM_WORKER_USER` set to the Slurm user whose fair-share to show. The **Account** row needs `SLURM_WORKER_FOCUS_ACCOUNTS`, a comma-separated list of accounts that get per-partition, per-reason, and per-user metrics; pick one in the **Account** list. Only listed accounts are expanded, so the number of series stays small. **Account fair-share** is the account's LevelFS (`slurm_account_fairshare_level`, normalized shares divided by effective usage): above 1 the account has used less than its share, below 1 more. It replaces `slurm_account_fairshare`, which Slurm leaves at 0 for every account.
+Open Grafana's **Slurm** dashboard, pick a **Cluster**, and optionally narrow the **Partition** list. It shows pipeline health (worker scrape, collectors, time since the last push, `sacct` lag, rejected pushes, fair-share), the queue (running and pending jobs, pending reasons, longest wait), GPU and node allocation, finished jobs of the monitored accounts (outcomes, queue wait, CPU and memory efficiency, GPU-hours), and slurmctld scheduler statistics. **Cluster GPUs** counts each node once and ignores the partition filter; partitions can share nodes, so per-partition panels count a shared node in each of its partitions. **Longest pending wait** covers only jobs pending for `Priority` or `Resources`, measured from eligible time: held, dependency, and QOS- or account-limited jobs can wait indefinitely. Finished-job panels lag by the agent's `sacct` delay (10 minutes by default), and their counters restart from zero when `slurm-worker` restarts; `increase()` handles the reset. Per-account panels are empty when `SLURM_WORKER_PER_ACCOUNT=0`. **My fair-share** needs `SLURM_WORKER_USER` set to the Slurm user whose fair-share to show. The **Account** row needs `SLURM_WORKER_FOCUS_ACCOUNTS`, a comma-separated list of accounts that get per-partition, per-reason, and per-user metrics; pick one in the **Account** list. Only listed accounts are expanded, so the number of series stays small. **Account fair-share** is the account's LevelFS (`slurm_account_fairshare_level`, normalized shares divided by effective usage): above 1 the account has used less than its share, below 1 more. It replaces `slurm_account_fairshare`, which Slurm leaves at 0 for every account.
 
 Prometheus and Grafana read `prometheus/` and `grafana/` through bind mounts. A deployment tool that replaces the whole checkout instead of updating it in place, as Dokploy does, leaves running containers on the deleted files: new scrape jobs and dashboards appear only once those containers are recreated. Recreate them after such a deploy, or add `--force-recreate` to the tool's compose command.
 

@@ -57,11 +57,19 @@ scrape_configs:
       - targets:
           - "grafana:3000"
 
+  # One worker per Slurm cluster. The cluster label separates their series; series stored before
+  # it was added have no cluster label (see the Slurm dashboard's Cluster variable).
   - job_name: "slurm"
     scrape_interval: 20s
     static_configs:
       - targets:
           - "slurm-worker:9343"
+        labels:
+          cluster: "nano4"
+      - targets:
+          - "slurm-worker-f1:9343"
+        labels:
+          cluster: "f1"
 
   - job_name: 'vllm'
     metrics_path: '/metrics'

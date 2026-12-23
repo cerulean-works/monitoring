@@ -71,7 +71,7 @@ services:
       - ./process-exporter/config.yml:/etc/process-exporter/config.yml:ro
     restart: unless-stopped
 
-  # Receives Slurm data pushed by agents on cluster login nodes and exposes it as metrics.
+  # Receives Slurm data pushed by agents on the nano4 cluster's login nodes and exposes it as metrics.
   # Route the reverse proxy to port 9342 (POST /slurm/ingest) only; Prometheus scrapes 9343.
   # 9343 also serves GET /snapshot/<kind> (squeue, sinfo, qos, wallet) to internal readers holding
   # SLURM_WORKER_SNAPSHOT_TOKEN.
@@ -93,6 +93,29 @@ services:
       SLURM_INGEST_FOCUS_ACCOUNTS: ${SLURM_WORKER_FOCUS_ACCOUNTS:-}
     volumes:
       - slurm-worker-data:/data
+    restart: unless-stopped
+
+  # Second Slurm cluster (NCHC F1). Same image, separate token, prefix, job database and Job Details
+  # queue, so the two clusters never overwrite each other. Route /slurm-f1/ingest and
+  # /slurm-f1/jobdetails/pending to port 9342 of this service; Prometheus scrapes 9343.
+  slurm-worker-f1:
+    container_name: slurm-worker-f1
+    build: ./slurm-worker
+    image: slurm-worker:local
+    read_only: true
+    cap_drop:
+      - ALL
+    environment:
+      SLURM_INGEST_TOKEN: ${SLURM_WORKER_F1_TOKEN:-}
+      SLURM_INGEST_SNAPSHOT_TOKEN: ${SLURM_WORKER_F1_SNAPSHOT_TOKEN:-}
+      SLURM_INGEST_PREFIX: /slurm-f1
+      SLURM_INGEST_JOB_DB: /data/jobs.db
+      SLURM_INGEST_USER: ${SLURM_WORKER_F1_USER:-}
+      SLURM_INGEST_PER_ACCOUNT: ${SLURM_WORKER_F1_PER_ACCOUNT:-1}
+      SLURM_INGEST_PER_USER: ${SLURM_WORKER_F1_PER_USER:-0}
+      SLURM_INGEST_FOCUS_ACCOUNTS: ${SLURM_WORKER_F1_FOCUS_ACCOUNTS:-}
+    volumes:
+      - slurm-worker-f1-data:/data
     restart: unless-stopped
 
   prometheus:
@@ -156,3 +179,5 @@ volumes:
     name: grafana-storage
   slurm-worker-data:
     name: slurm-worker-data
+  slurm-worker-f1-data:
+    name: slurm-worker-f1-data
