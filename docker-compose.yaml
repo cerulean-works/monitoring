@@ -73,8 +73,8 @@ services:
 
   # Receives Slurm data pushed by agents on the nano4 cluster's login nodes and exposes it as metrics.
   # Route the reverse proxy to port 9342 (POST /slurm/ingest) only; Prometheus scrapes 9343.
-  # 9343 also serves GET /snapshot/<kind> (squeue, sinfo, qos, wallet) to internal readers holding
-  # SLURM_WORKER_SNAPSHOT_TOKEN.
+  # 9343 also serves GET /snapshot/<kind> (squeue, sinfo, qos, wallet) and GET /jobs/finished to
+  # internal readers holding SLURM_WORKER_SNAPSHOT_TOKEN.
   slurm-worker:
     container_name: slurm-worker
     build: ./slurm-worker
@@ -86,6 +86,7 @@ services:
       SLURM_INGEST_TOKEN: ${SLURM_WORKER_TOKEN:-}
       SLURM_INGEST_SNAPSHOT_TOKEN: ${SLURM_WORKER_SNAPSHOT_TOKEN:-}
       SLURM_INGEST_PREFIX: /slurm
+      SLURM_INGEST_CLUSTER_NAME: nano4
       SLURM_INGEST_JOB_DB: /data/jobs.db
       SLURM_INGEST_USER: ${SLURM_WORKER_USER:-}
       SLURM_INGEST_PER_ACCOUNT: ${SLURM_WORKER_PER_ACCOUNT:-1}
@@ -109,6 +110,7 @@ services:
       SLURM_INGEST_TOKEN: ${SLURM_WORKER_F1_TOKEN:-}
       SLURM_INGEST_SNAPSHOT_TOKEN: ${SLURM_WORKER_F1_SNAPSHOT_TOKEN:-}
       SLURM_INGEST_PREFIX: /slurm-f1
+      SLURM_INGEST_CLUSTER_NAME: f1
       SLURM_INGEST_JOB_DB: /data/jobs.db
       SLURM_INGEST_USER: ${SLURM_WORKER_F1_USER:-}
       SLURM_INGEST_PER_ACCOUNT: ${SLURM_WORKER_F1_PER_ACCOUNT:-1}

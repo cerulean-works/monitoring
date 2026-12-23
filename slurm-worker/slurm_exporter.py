@@ -422,7 +422,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     nodes INTEGER, nodelist TEXT, cpus INTEGER, gpus INTEGER, mem_alloc_mb INTEGER,
     cpu_used_s REAL, max_rss_bytes INTEGER, disk_read_bytes INTEGER, disk_write_bytes INTEGER,
     cpu_eff REAL, mem_eff REAL, gpu_hours REAL,
-    working_directory TEXT, submit_line TEXT
+    working_directory TEXT, submit_line TEXT,
+    seq INTEGER
 );
 CREATE INDEX IF NOT EXISTS jobs_end ON jobs(end);
 CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user);
@@ -495,15 +496,44 @@ def summarize_job(j):
     }
 
 
+# What GET /jobs/finished returns of a row: no working directory, submit line, node list or
+# efficiency figures. A fixed list, never SELECT *, so a new column is private until added here.
+FINISHED_FIELDS = ("job_id", "array_job_id", "array_task_id", "name", "user", "account", "partition", "qos",
+                   "state", "exit_code", "signal", "submit", "start", "end", "elapsed_s", "wait_s",
+                   "nodes", "cpus", "gpus", "seq")
+FINISHED_LIMIT = 500        # default page size of GET /jobs/finished
+FINISHED_MAX_LIMIT = 1000   # largest page it serves
+
+
 class JobDB:
-    """Per-job records in SQLite: unlimited detail, no Prometheus cardinality cost."""
+    """Per-job records in SQLite: unlimited detail, no Prometheus cardinality cost.
+
+    Every write gets seq = MAX(seq) + 1, so seq orders rows by when this database learned of them
+    (not by job id or end time): a reader that pages by seq never misses a row that arrived late,
+    and a row written again (INSERT OR REPLACE) comes back with a new seq.
+    """
 
     def __init__(self, path):
         import sqlite3
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
-        self.conn.executescript(JOB_DB_SCHEMA)
-        self.cols = None
         self.lock = threading.Lock()
+        with self.lock, self.conn:
+            self.conn.executescript(JOB_DB_SCHEMA)
+            self.migrate()
+        self.cols = None
+
+    def migrate(self):
+        """Give a database from an older version its seq column and number its rows once, by rowid."""
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")]
+        if "seq" not in cols:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN seq INTEGER")
+        todo = [r[0] for r in self.conn.execute("SELECT rowid FROM jobs WHERE seq IS NULL ORDER BY rowid")]
+        if todo:
+            base = self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM jobs").fetchone()[0]
+            self.conn.executemany("UPDATE jobs SET seq=? WHERE rowid=?",
+                                  [(base + i, rowid) for i, rowid in enumerate(todo, 1)])
+            log.info("job db: numbered %d existing rows", len(todo))
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_seq ON jobs(seq)")
 
     def has(self, job_id):
         with self.lock:
@@ -512,11 +542,20 @@ class JobDB:
     def upsert(self, recs):
         if not recs:
             return
-        cols = list(recs[0].keys())
+        cols = [c for c in recs[0].keys() if c != "seq"] + ["seq"]
         sql = "INSERT OR REPLACE INTO jobs (%s) VALUES (%s)" % (
             ",".join(cols), ",".join("?" * len(cols)))
         with self.lock, self.conn:
-            self.conn.executemany(sql, [[r[c] for c in cols] for r in recs])
+            base = self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM jobs").fetchone()[0]
+            self.conn.executemany(sql, [[r[c] for c in cols[:-1]] + [base + i] for i, r in enumerate(recs, 1)])
+
+    def finished(self, after=0, limit=FINISHED_LIMIT):
+        """Rows with seq > after in seq order, at most limit, as dicts of FINISHED_FIELDS only."""
+        limit = min(max(int(limit), 1), FINISHED_MAX_LIMIT)
+        sql = "SELECT %s FROM jobs WHERE seq > ? ORDER BY seq LIMIT ?" % ",".join(FINISHED_FIELDS)
+        with self.lock:
+            rows = self.conn.execute(sql, (int(after), limit)).fetchall()
+        return [dict(zip(FINISHED_FIELDS, r)) for r in rows]
 
 
 def sacct_finished(start, end, timeout, accounts=""):
@@ -809,11 +848,66 @@ class TextCollector(Collector):
 
 
 class SinfoCollector(TextCollector):
+    """sinfo for Canopy's partition panel; with --sinfo-partition-interval, `scontrol show partition` too.
+
+    The partition read (per-partition TotalCPUs and TRES, which change rarely) is a second, optional
+    entry. It runs on its own thread at most once per interval, and every sinfo run attaches the
+    newest result, so a slow or failing scontrol never delays or fails the sinfo snapshot. A failed
+    read keeps the last good entry (or, before the first good one, records the failure) and is
+    retried sooner.
+    """
     name = "sinfo"
+    PARTITION_RETRY = 300  # seconds before a failed partition read is tried again (capped by the interval)
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.partition_interval = getattr(args, "sinfo_partition_interval", 0)  # 0 = off
+        self.partition = None       # the entry sinfo snapshots carry: last good read, else last failure
+        self.partition_due = 0.0    # when the next partition read may start
+        self.partition_thread = None
+        self.partition_lock = threading.Lock()
 
     def fetch(self):
         e = run_required(sinfo_command(), self.args.timeout)
-        return {"commands": [e]}, {"collected_at": time.time()}
+        cmds = [e]
+        if self.partition_interval:
+            self.refresh_partition()
+            with self.partition_lock:
+                if self.partition is not None:
+                    cmds.append(self.partition)
+        return {"commands": cmds}, {"collected_at": time.time()}
+
+    def prime(self):
+        """Read partitions now and wait for it (one-shot runs, which have no later sinfo run)."""
+        if self.partition_interval:
+            self.refresh_partition(wait=True)
+
+    def refresh_partition(self, wait=False):
+        """Start a background partition read if one is due and none is running."""
+        with self.partition_lock:
+            t = self.partition_thread
+            if (t is None or not t.is_alive()) and time.time() >= self.partition_due:
+                t = self.partition_thread = threading.Thread(target=self.read_partition,
+                                                             name="sinfo-partition", daemon=True)
+                t.start()
+        if wait and t is not None:
+            t.join()
+
+    def read_partition(self):
+        e = None
+        try:
+            e = run_optional(partition_command(), self.args.timeout)
+        except Exception as x:  # never let the thread die without scheduling the next try
+            e = {"command": partition_command().display, "exit": -1, "stdout": "", "stderr": type(x).__name__}
+        finally:
+            ok = e is not None and e["exit"] == 0
+            with self.partition_lock:
+                if e is not None and (ok or self.partition is None or self.partition["exit"] != 0):
+                    self.partition = e
+                wait = self.partition_interval if ok else min(self.partition_interval, self.PARTITION_RETRY)
+                self.partition_due = time.time() + wait
+            if not ok:
+                log.warning("sinfo: partition read failed: exit %s", e["exit"] if e else "?")
 
 
 class QosCollector(TextCollector):
@@ -1044,6 +1138,8 @@ def add_fetch_args(p, collectors="squeue,nodes,sacct,sdiag,sshare"):
             help="only these Slurm accounts in sacct, comma-separated; empty = every account visible to you")
     setting(p, "--sinfo-interval", 20, positive_int,
             help="seconds between sinfo runs (slurmctld); at most Canopy's sinfo interval")
+    setting(p, "--sinfo-partition-interval", 0, non_negative_int,
+            help="seconds between `scontrol show partition` reads attached to the sinfo snapshot; 0 = off")
     setting(p, "--qos-interval", 3600, positive_int,
             help="seconds between QoS snapshots (sacctmgr show qos/assoc: slurmdbd; scontrol: slurmctld)")
     setting(p, "--qos-accounts", "",
