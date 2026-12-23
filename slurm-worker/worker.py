@@ -6,7 +6,7 @@ turns it into Prometheus metrics with the same code the standalone exporter
 uses, keeps one row per finished job in SQLite, and serves GET /metrics for
 Prometheus. With a snapshot token it also keeps the latest squeue, sinfo, qos
 and wallet payloads as pushed and serves them to internal readers
-(GET /snapshot/<kind>).
+(GET /snapshot/<kind>), and pages through the finished jobs in SQLite (GET /jobs/finished).
 
 It also relays Canopy's Job Details requests (one `sacct -j <id>`) to the agent: Canopy
 queues {jobId, level}, the agent long-polls for them and posts the verbatim result back.
@@ -15,8 +15,8 @@ Listeners (separate ports, so a reverse proxy can only ever reach ingest):
   --listen          POST <prefix>/ingest from agents (bearer token), GET /healthz,
                     GET <prefix>/jobdetails/pending (agent long poll, bearer token)
   --metrics-listen  GET /metrics for Prometheus, GET /healthz,
-                    GET /snapshot/<kind>, POST /jobdetails, GET /jobdetails/<id>
-                    (snapshot token); internal network only
+                    GET /snapshot/<kind>, POST /jobdetails, GET /jobdetails/<id>,
+                    GET /jobs/finished (snapshot token); internal network only
 """
 
 import argparse
@@ -92,6 +92,10 @@ class State:
     def reject(self, reason):
         with self.lock:
             self.rejected[reason] = self.rejected.get(reason, 0) + 1
+
+    def job_db(self):
+        """The sacct collector's SQLite store, or None without --job-db."""
+        return self.collectors["sacct"].db
 
     def stale_after(self, c):
         """Seconds a snapshot stays current: two missed pushes, never sooner than --stale-after."""
@@ -408,6 +412,8 @@ def make_metrics_handler(state, snapshot_token="", prefix="/slurm"):
         for p in (prefix.rstrip("/") + "/snapshot/" + kind, "/snapshot/" + kind):
             snapshot_paths[p] = kind
     jobdetails_roots = (prefix.rstrip("/") + "/jobdetails", "/jobdetails")
+    finished_paths = (prefix.rstrip("/") + "/jobs/finished", "/jobs/finished")
+    cluster = getattr(state.args, "cluster_name", "")
 
     class MetricsHandler(Handler):
         def do_GET(self):
@@ -420,6 +426,8 @@ def make_metrics_handler(state, snapshot_token="", prefix="/slurm"):
                 self.snapshot(snapshot_paths[path])
             elif path.rpartition("/")[0] in jobdetails_roots:
                 self.jobdetails_get(path.rpartition("/")[2])
+            elif path in finished_paths:
+                self.finished()
             else:
                 self.reply(404, b"not found\n")
 
@@ -459,6 +467,18 @@ def make_metrics_handler(state, snapshot_token="", prefix="/slurm"):
             if doc is None:
                 return self.reply_json(404, {"error": "not_found"})
             self.reply_json(200, doc)
+
+        def finished(self):
+            """GET /jobs/finished?after=<seq>&limit=N: finished jobs in the order this worker stored them."""
+            if not self.jobdetails_auth():
+                return
+            db = state.job_db()
+            if db is None:
+                return self.reply_json(503, {"error": "job_db_disabled"})
+            after = query_int(self.path, "after", 0, 0, 2 ** 62)
+            limit = query_int(self.path, "limit", se.FINISHED_LIMIT, 1, se.FINISHED_MAX_LIMIT)
+            jobs = db.finished(after, limit)
+            self.reply_json(200, {"cluster": cluster, "jobs": jobs, "next": jobs[-1]["seq"] if jobs else after})
 
         def snapshot(self, kind):
             if not snapshot_token:
@@ -598,6 +618,8 @@ def parse_args(argv=None):
                help="file with the bearer token for GET /snapshot/<kind> (%s) on the metrics listener; "
                "else env %sSNAPSHOT_TOKEN; empty = route disabled" % (",".join(SNAPSHOT_KINDS), se.ENV_PREFIX))
     se.setting(p, "--prefix", "/slurm", help="path prefix the reverse proxy forwards")
+    se.setting(p, "--cluster-name", "", help="label GET /jobs/finished returns with its rows, as given "
+               "(one worker serves one cluster); empty = none")
     se.setting(p, "--stale-after", 300, se.positive_int, help="seconds before an unrefreshed snapshot is dropped; "
                "at least twice the push interval the agent announces")
     se.add_process_args(p)
