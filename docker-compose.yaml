@@ -92,6 +92,9 @@ services:
       SLURM_INGEST_PER_ACCOUNT: ${SLURM_WORKER_PER_ACCOUNT:-1}
       SLURM_INGEST_PER_USER: ${SLURM_WORKER_PER_USER:-0}
       SLURM_INGEST_FOCUS_ACCOUNTS: ${SLURM_WORKER_FOCUS_ACCOUNTS:-}
+    # SQLite's temporary files (sorts while building indexes); the root filesystem is read-only.
+    tmpfs:
+      - /tmp:size=256m,mode=1777
     volumes:
       - slurm-worker-data:/data
     restart: unless-stopped
@@ -116,6 +119,9 @@ services:
       SLURM_INGEST_PER_ACCOUNT: ${SLURM_WORKER_F1_PER_ACCOUNT:-1}
       SLURM_INGEST_PER_USER: ${SLURM_WORKER_F1_PER_USER:-0}
       SLURM_INGEST_FOCUS_ACCOUNTS: ${SLURM_WORKER_F1_FOCUS_ACCOUNTS:-}
+    # SQLite's temporary files (sorts while building indexes); the root filesystem is read-only.
+    tmpfs:
+      - /tmp:size=256m,mode=1777
     volumes:
       - slurm-worker-f1-data:/data
     restart: unless-stopped

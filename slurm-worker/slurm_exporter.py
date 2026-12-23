@@ -406,14 +406,17 @@ class NodesCollector(Collector):
         return m.render()
 
 
-FINISHED_STATES = "CA,CD,DL,F,NF,OOM,PR,TO,BF"
+# RQ: a run that ended because the job was requeued (with -D sacct lists every run of a job)
+FINISHED_STATES = "CA,CD,DL,F,NF,OOM,PR,TO,BF,RQ"
 WAIT_BUCKETS = (60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 3 * 86400, 7 * 86400)
 ELAPSED_BUCKETS = (60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 4 * 86400, 7 * 86400)
 EFF_BUCKETS = (0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0, 1.5)
 
-JOB_DB_SCHEMA = """
-CREATE TABLE IF NOT EXISTS jobs (
-    job_id INTEGER PRIMARY KEY,
+# One row per run: a requeued job has one row for each time it ran, told apart by its start
+# (0 for a run that never started). A database from before this layout is rebuilt on open.
+JOBS_TABLE = """
+CREATE TABLE IF NOT EXISTS %s (
+    job_id INTEGER NOT NULL,
     array_job_id INTEGER, array_task_id INTEGER,
     name TEXT, user TEXT, account TEXT, partition TEXT, qos TEXT,
     state TEXT, exit_code INTEGER, signal TEXT,
@@ -423,12 +426,21 @@ CREATE TABLE IF NOT EXISTS jobs (
     cpu_used_s REAL, max_rss_bytes INTEGER, disk_read_bytes INTEGER, disk_write_bytes INTEGER,
     cpu_eff REAL, mem_eff REAL, gpu_hours REAL,
     working_directory TEXT, submit_line TEXT,
-    seq INTEGER
-);
-CREATE INDEX IF NOT EXISTS jobs_end ON jobs(end);
-CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user);
-CREATE INDEX IF NOT EXISTS jobs_account ON jobs(account);
-"""
+    seq INTEGER,
+    PRIMARY KEY (job_id, start)
+)"""
+JOB_COLUMNS = ("job_id", "array_job_id", "array_task_id", "name", "user", "account", "partition", "qos",
+               "state", "exit_code", "signal", "submit", "eligible", "start", "end", "wait_s", "elapsed_s",
+               "time_limit_min", "nodes", "nodelist", "cpus", "gpus", "mem_alloc_mb", "cpu_used_s",
+               "max_rss_bytes", "disk_read_bytes", "disk_write_bytes", "cpu_eff", "mem_eff", "gpu_hours",
+               "working_directory", "submit_line", "seq")
+JOB_INDEXES = ("CREATE INDEX IF NOT EXISTS jobs_end ON jobs(end)",
+               "CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user)",
+               "CREATE INDEX IF NOT EXISTS jobs_account ON jobs(account)",
+               "CREATE UNIQUE INDEX IF NOT EXISTS jobs_seq ON jobs(seq)")
+# The highest seq ever given out, so no seq is reused even after the row holding it is replaced.
+JOB_META = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+JOB_DB_SCHEMA = ";\n".join([JOBS_TABLE % "jobs", JOB_META] + list(JOB_INDEXES)) + ";\n"
 
 
 def tres_list(lst, typ, name=None):
@@ -506,38 +518,92 @@ FINISHED_MAX_LIMIT = 1000   # largest page it serves
 
 
 class JobDB:
-    """Per-job records in SQLite: unlimited detail, no Prometheus cardinality cost.
+    """Per-run records in SQLite: unlimited detail, no Prometheus cardinality cost.
 
-    Every write gets seq = MAX(seq) + 1, so seq orders rows by when this database learned of them
-    (not by job id or end time): a reader that pages by seq never misses a row that arrived late,
-    and a row written again (INSERT OR REPLACE) comes back with a new seq.
+    A run is (job_id, start): a requeued job keeps one row per run. Every write gets the next seq
+    (one more than any seq given out before, kept in meta even after a row is replaced), so seq
+    orders rows by when this database learned of them, never repeats, and a row written again
+    (INSERT OR REPLACE) comes back with a new seq.
     """
 
     def __init__(self, path):
         import sqlite3
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        # SQLite's temporary files (index builds, sorts, statement journals) stay in memory: the
+        # worker's container has a read-only root and no writable temp directory, only the
+        # database's own directory is writable. Without this a large index build fails with
+        # "disk I/O error" (it did, migrating 30887 rows on nano4).
+        self.conn.execute("PRAGMA temp_store=MEMORY")
         self.lock = threading.Lock()
-        with self.lock, self.conn:
-            self.conn.executescript(JOB_DB_SCHEMA)
+        with self.lock:
             self.migrate()
         self.cols = None
 
     def migrate(self):
-        """Give a database from an older version its seq column and number its rows once, by rowid."""
-        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")]
-        if "seq" not in cols:
-            self.conn.execute("ALTER TABLE jobs ADD COLUMN seq INTEGER")
-        todo = [r[0] for r in self.conn.execute("SELECT rowid FROM jobs WHERE seq IS NULL ORDER BY rowid")]
-        if todo:
-            base = self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM jobs").fetchone()[0]
-            self.conn.executemany("UPDATE jobs SET seq=? WHERE rowid=?",
-                                  [(base + i, rowid) for i, rowid in enumerate(todo, 1)])
-            log.info("job db: numbered %d existing rows", len(todo))
-        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_seq ON jobs(seq)")
+        """Bring a database from any earlier version to the current layout in one transaction.
 
-    def has(self, job_id):
+        Before seq: add the column and number the rows once, in rowid order. Before runs (job_id
+        alone was the key): rebuild the table keyed by (job_id, start), keeping every row and its
+        seq. Then record the highest seq, so readers' cursors stay valid and no seq is reused.
+        """
+        conn = self.conn
+        level, conn.isolation_level = conn.isolation_level, None  # explicit BEGIN/COMMIT, DDL included
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(JOBS_TABLE % "jobs")
+            conn.execute(JOB_META)
+            info = conn.execute("PRAGMA table_info(jobs)").fetchall()
+            if "seq" not in [r[1] for r in info]:
+                conn.execute("ALTER TABLE jobs ADD COLUMN seq INTEGER")
+            todo = [r[0] for r in conn.execute("SELECT rowid FROM jobs WHERE seq IS NULL ORDER BY rowid")]
+            if todo:
+                base = self.high_water()
+                conn.executemany("UPDATE jobs SET seq=? WHERE rowid=?",
+                                 [(base + i, rowid) for i, rowid in enumerate(todo, 1)])
+                log.info("job db: numbered %d existing rows", len(todo))
+            key = [r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5])]
+            if key != ["job_id", "start"]:
+                self.rebuild()
+            for sql in JOB_INDEXES:
+                conn.execute(sql)
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('seq', ?)", (self.high_water(),))
+            conn.execute("COMMIT")
+        except BaseException:
+            # SQLite rolls back by itself after some errors (an I/O error, for one); a ROLLBACK
+            # then fails and would hide the error that matters
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.isolation_level = level
+
+    def rebuild(self):
+        """Re-key an older jobs table by (job_id, start), every row and seq kept (inside migrate's transaction)."""
+        conn = self.conn
+        have = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+        before = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM jobs").fetchone()
+        conn.execute("DROP TABLE IF EXISTS jobs_new")
+        conn.execute(JOBS_TABLE % "jobs_new")
+        cols = [c for c in JOB_COLUMNS if c in have]
+        src = ["COALESCE(start, 0)" if c == "start" else c for c in cols]
+        conn.execute("INSERT INTO jobs_new (%s) SELECT %s FROM jobs" % (",".join(cols), ",".join(src)))
+        after = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM jobs_new").fetchone()
+        if after != before:
+            raise RuntimeError("job db rebuild lost rows: %r -> %r" % (before, after))
+        conn.execute("DROP TABLE jobs")
+        conn.execute("ALTER TABLE jobs_new RENAME TO jobs")
+        log.info("job db: re-keyed %d rows by (job_id, start)", before[0])
+
+    def high_water(self):
+        """The highest seq given out so far (the table's and the one recorded in meta)."""
+        row = self.conn.execute("SELECT MAX(COALESCE((SELECT MAX(seq) FROM jobs), 0), "
+                                "COALESCE((SELECT value FROM meta WHERE key='seq'), 0))").fetchone()
+        return row[0]
+
+    def has(self, job_id, start):
         with self.lock:
-            return self.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (job_id,)).fetchone() is not None
+            return self.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND start=?",
+                                     (job_id, start or 0)).fetchone() is not None
 
     def upsert(self, recs):
         if not recs:
@@ -546,8 +612,10 @@ class JobDB:
         sql = "INSERT OR REPLACE INTO jobs (%s) VALUES (%s)" % (
             ",".join(cols), ",".join("?" * len(cols)))
         with self.lock, self.conn:
-            base = self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM jobs").fetchone()[0]
-            self.conn.executemany(sql, [[r[c] for c in cols[:-1]] + [base + i] for i, r in enumerate(recs, 1)])
+            base = self.high_water()
+            self.conn.executemany(sql, [[(r[c] or 0) if c == "start" else r[c] for c in cols[:-1]] + [base + i]
+                                        for i, r in enumerate(recs, 1)])
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('seq', ?)", (base + len(recs),))
 
     def finished(self, after=0, limit=FINISHED_LIMIT):
         """Rows with seq > after in seq order, at most limit, as dicts of FINISHED_FIELDS only."""
@@ -559,7 +627,7 @@ class JobDB:
 
 
 def sacct_finished(start, end, timeout, accounts=""):
-    cmd = ["sacct", "-a", "--json", "-s", FINISHED_STATES]
+    cmd = ["sacct", "-a", "-D", "--json", "-s", FINISHED_STATES]  # -D: every run of a requeued job
     if accounts:
         if not ACCOUNTS_RE.match(accounts):
             raise ValueError("invalid account list %r" % accounts)
@@ -586,7 +654,7 @@ class SacctCollector(Collector):
         super().__init__(args)
         self.since = int(time.time()) - args.sacct_delay - args.sacct_lookback
         self.counters = Metrics()
-        self.seen = {}  # job_id -> end time, to dedupe across overlapping windows
+        self.seen = {}  # (job_id, start) -> end time, to dedupe runs across overlapping windows
         self.db = JobDB(args.job_db) if args.job_db else None
 
     def fetch(self):
@@ -607,13 +675,13 @@ class SacctCollector(Collector):
         recs = []
         for j in jobs:
             r = summarize_job(j)
-            jid, end = r["job_id"], r["end"]
-            if not end or end < start or end > until or jid in self.seen:
+            run, end = (r["job_id"], r["start"] or 0), r["end"]  # one run of a possibly requeued job
+            if not end or end < start or end > until or run in self.seen:
                 continue
-            if self.db and self.db.has(jid):  # e.g. re-delivered after a restart
-                self.seen[jid] = end
+            if self.db and self.db.has(*run):  # e.g. re-delivered after a restart
+                self.seen[run] = end
                 continue
-            self.seen[jid] = end
+            self.seen[run] = end
             recs.append(r)
             part, state = r["partition"], r["state"]
             pl = {"partition": part}
