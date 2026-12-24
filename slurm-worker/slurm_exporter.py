@@ -342,18 +342,52 @@ class SqueueCollector(Collector):
         return m.render()
 
 
+# States that keep a node out of the idle metrics (slurm_*_idle).
+NODE_UNAVAILABLE = frozenset({"DOWN", "DRAIN", "FAIL", "NOT_RESPONDING", "MAINTENANCE",
+                              "REBOOT_REQUESTED", "POWERED_DOWN"})
+NODES_SOURCES = ("scontrol", "sinfo")
+
+
+def nodes_source(v):
+    if v not in NODES_SOURCES:
+        raise ValueError("must be one of %s" % ", ".join(NODES_SOURCES))
+    return v
+
+
+def nodes_command(source="scontrol"):
+    """The node list as JSON. Slurm 22.05's scontrol has no --json; its `sinfo --json` lists the
+    same nodes (state as one lowercase word plus state_flags, see node_states)."""
+    if source == "sinfo":
+        return ["sinfo", "--all", "--json"]
+    return ["scontrol", "--all", "show", "nodes", "--json"]
+
+
+def node_states(n):
+    """A node's state as one upper-case list, base state first, then its flags.
+
+    scontrol --json (23.02+) gives ["MIXED", "PLANNED"]; sinfo --json on 22.05 gives
+    "mixed" with the flags apart in state_flags.
+    """
+    st = n.get("state")
+    if isinstance(st, str):
+        st = [st] + [f for f in n.get("state_flags") or [] if isinstance(f, str)]
+    states = [str(x).upper() for x in st or [] if x]
+    return states or ["UNKNOWN"]
+
+
 class NodesCollector(Collector):
     name = "nodes"
 
     def fetch(self):
-        return run_json(["scontrol", "--all", "show", "nodes", "--json"], self.args.timeout), {"collected_at": time.time()}
+        return run_json(nodes_command(getattr(self.args, "nodes_source", "scontrol")),
+                        self.args.timeout), {"collected_at": time.time()}
 
     def process(self, data, meta):
         now = meta.get("collected_at") or time.time()
         m = Metrics()
         part_filter = self.args.partitions
         for n in data.get("nodes", []):
-            states = n.get("state") or ["UNKNOWN"]
+            states = node_states(n)
             base = states[0]
             flags = states[1:]
             parts = n.get("partitions") or []
@@ -363,9 +397,7 @@ class NodesCollector(Collector):
             amem = num(n.get("alloc_memory"))
             gpus = gpus_from_gres(n.get("gres", ""))
             agpus = gpus_from_gres(n.get("gres_used", ""))
-            unavailable = bool({"DOWN", "DRAIN", "FAIL", "NOT_RESPONDING",
-                                "MAINTENANCE", "REBOOT_REQUESTED", "POWERED_DOWN"}
-                               & set(states))
+            unavailable = bool(NODE_UNAVAILABLE & set(states))
 
             m.add("slurm_nodes", 1, {"state": base}, "Nodes by base state", inc=True)
             # cluster totals count each node once; partitions overlap, so their sums do not
@@ -404,6 +436,80 @@ class NodesCollector(Collector):
                 m.add("slurm_partition_cpus_idle", 0 if unavailable else max(cpus - acpus, 0), pl,
                       "Idle CPUs on available (not down/drained) nodes in partition", inc=True)
         return m.render()
+
+
+# What GET /snapshot/partitions counts as free. A node is unusable for a new job when it carries
+# any of these states (NODE_UNAVAILABLE plus the ones that hold a node back from the scheduler).
+# PLANNED is apart: the backfill scheduler holds the node for a pending job, so what is free there
+# goes into *_planned, not *_idle. The metrics keep NODE_UNAVAILABLE as it is.
+PARTITION_UNUSABLE = NODE_UNAVAILABLE | {"RESERVED", "REBOOT_ISSUED", "POWERING_DOWN", "POWERING_UP",
+                                         "POWER_DOWN", "FUTURE", "INVALID_REG", "BLOCKED",
+                                         "UNKNOWN"}
+# A node with less than this much memory (MiB) unallocated can take no job, so it has no free CPUs or
+# GPUs. Nodes whose real_memory is at most this are taken as not tracking memory and skip the rule.
+PARTITION_MIN_FREE_MEM_MB = 1024
+PARTITION_FIELDS = ("nodes", "nodes_usable", "nodes_free",
+                    "cpus_total", "cpus_alloc", "cpus_idle", "cpus_planned",
+                    "gpus_total", "gpus_alloc", "gpus_idle", "gpus_planned",
+                    "max_free_cpus_one_node", "max_free_gpus_one_node")
+
+
+def count(v):
+    """A Slurm JSON number as a non-negative int (0 when unset or not a number)."""
+    v = num(v)
+    try:
+        return max(int(v), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def partition_summary(data):
+    """Free CPUs and GPUs per partition from a node list (scontrol or 22.05 sinfo --json).
+
+    Counts and partition names only. A node in several partitions counts in each. Every partition
+    is included, whatever --partitions says.
+    """
+    parts = {}
+    for n in data.get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        states = set(node_states(n))
+        usable = not (states & PARTITION_UNUSABLE)
+        planned = usable and "PLANNED" in states
+        cpus, acpus = count(n.get("cpus")), count(n.get("alloc_cpus"))
+        # cores kept for the node itself (CoreSpec) are not in effective_cpus; 22.05 has no such field
+        eff = count(n.get("effective_cpus")) if n.get("effective_cpus") is not None else cpus
+        gpus = gpus_from_gres(n.get("gres") or "")
+        agpus = gpus_from_gres(n.get("gres_used") or "")
+        real_mem = count(n.get("real_memory"))
+        mem_short = (real_mem > PARTITION_MIN_FREE_MEM_MB and
+                     real_mem - count(n.get("alloc_memory")) < PARTITION_MIN_FREE_MEM_MB)
+        free_cpus = free_gpus = 0
+        if usable and not mem_short:
+            free_cpus, free_gpus = max(eff - acpus, 0), max(gpus - agpus, 0)
+        whole = usable and not planned and not mem_short and acpus == 0 and agpus == 0
+        for p in n.get("partitions") or []:
+            if not isinstance(p, str) or not p:
+                continue
+            t = parts.get(p)
+            if t is None:
+                t = parts[p] = dict.fromkeys(PARTITION_FIELDS, 0)
+            t["nodes"] += 1
+            t["nodes_usable"] += usable
+            t["nodes_free"] += whole
+            t["cpus_total"] += cpus
+            t["cpus_alloc"] += acpus
+            t["gpus_total"] += gpus
+            t["gpus_alloc"] += agpus
+            if planned:
+                t["cpus_planned"] += free_cpus
+                t["gpus_planned"] += free_gpus
+            else:
+                t["cpus_idle"] += free_cpus
+                t["gpus_idle"] += free_gpus
+                t["max_free_cpus_one_node"] = max(t["max_free_cpus_one_node"], free_cpus)
+                t["max_free_gpus_one_node"] = max(t["max_free_gpus_one_node"], free_gpus)
+    return parts
 
 
 # RQ: a run that ended because the job was requeued (with -D sacct lists every run of a job)
@@ -1193,6 +1299,9 @@ def add_fetch_args(p, collectors="squeue,nodes,sacct,sdiag,sshare"):
     setting(p, "--collectors", collectors, help="comma-separated subset of: %s" % ",".join(COLLECTORS))
     setting(p, "--squeue-interval", 20, positive_int, help="seconds between squeue runs (slurmctld)")
     setting(p, "--nodes-interval", 60, positive_int, help="seconds between scontrol show nodes runs (slurmctld)")
+    setting(p, "--nodes-source", "scontrol", nodes_source,
+            help="command for the nodes kind: scontrol (show nodes --json, Slurm 23.02+) or sinfo "
+                 "(sinfo --json, for Slurm 22.05, whose scontrol has no --json)")
     setting(p, "--sdiag-interval", 60, positive_int, help="seconds between sdiag runs (slurmctld)")
     setting(p, "--sshare-interval", 600, positive_int, help="seconds between sshare runs (slurmdbd)")
     setting(p, "--sacct-interval", 600, positive_int, help="seconds between sacct runs (slurmdbd)")

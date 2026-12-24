@@ -5,7 +5,8 @@ Receives raw Slurm JSON from agent.py (POST /ingest, gzip, bearer token),
 turns it into Prometheus metrics with the same code the standalone exporter
 uses, keeps one row per finished job in SQLite, and serves GET /metrics for
 Prometheus. With a snapshot token it also keeps the latest squeue, sinfo, qos
-and wallet payloads as pushed and serves them to internal readers
+and wallet payloads as pushed and a small per-partition summary of free CPUs and
+GPUs made from the latest nodes payload, serves them to internal readers
 (GET /snapshot/<kind>), and pages through the finished jobs in SQLite (GET /jobs/finished).
 
 It also relays Canopy's Job Details requests (one `sacct -j <id>`) to the agent: Canopy
@@ -44,7 +45,9 @@ log = logging.getLogger("slurm_worker")
 MAX_BODY = 64 * 1048576          # compressed
 MAX_INFLATED = 1024 * 1048576    # decompressed (sshare is ~18 MB, squeue ~8 MB)
 MAX_INTERVAL = 86400             # cap on the push interval an agent may announce
-SNAPSHOT_KINDS = ("squeue", "sinfo", "qos", "wallet")  # kept for GET /snapshot/<kind>; others 404
+SNAPSHOT_KINDS = ("squeue", "sinfo", "qos", "wallet", "partitions")  # GET /snapshot/<kind>; others 404
+# Snapshots derived from another kind: only the small result is kept, never that kind's payload.
+DERIVED_SNAPSHOTS = {"partitions": "nodes"}
 
 
 class State:
@@ -53,6 +56,7 @@ class State:
         self.collectors = {n: cls(args) for n, cls in se.COLLECTORS.items()}
         self.keep_snapshots = keep_snapshots
         self.snapshots = {}      # kind -> raw payload bytes of the newest accepted snapshot
+        self.derive_failed = {}  # derived kind -> True while its last derivation failed
         self.ingest = {}         # (source, kind) -> [last_ts, count, bytes]
         self.rejected = {}       # reason -> count
         self.lock = threading.Lock()
@@ -73,14 +77,45 @@ class State:
             # sacct is cumulative: always newest. Snapshots: ignore out-of-order old ones.
             collected = float(meta.get("collected_at") or time.time())
             if kind == "sacct" or collected >= c.last_success:
+                derived = self.derive(kind, payload, collected) if self.keep_snapshots else {}
                 c.text = text
                 c.last_success = max(c.last_success, collected)
                 c.push_interval = announced_interval(meta)
                 if self.keep_snapshots and raw is not None and kind in SNAPSHOT_KINDS:
                     self.snapshots[kind] = raw
+                for k, body in derived.items():
+                    if body is None:
+                        self.snapshots.pop(k, None)  # readers get 503, never old figures
+                    else:
+                        self.snapshots[k] = body
             c.ok = 1
             c.last_duration = time.time() - t0
         return kind
+
+    def derive(self, kind, payload, collected):
+        """{snapshot kind: body, or None to drop it} of the snapshots made from this payload.
+
+        A failure here never fails the push: the payload's metrics still count, the derived
+        snapshot is dropped until a payload derives cleanly, and only the first failure is logged.
+        """
+        out = {}
+        if kind == "nodes":
+            try:
+                meta = payload.get("meta") or {}
+                doc = {"meta": {"kind": "partitions", "collected_at": collected,
+                                "source": str(meta.get("source", ""))[:64]},
+                       "data": {"cluster": getattr(self.args, "cluster_name", ""),
+                                "partitions": se.partition_summary(payload.get("data") or {})}}
+                out["partitions"] = json.dumps(doc, separators=(",", ":")).encode()
+                if self.derive_failed.pop("partitions", None):
+                    log.info("partitions summary recovered")
+            except Exception as e:
+                out["partitions"] = None
+                if not self.derive_failed.get("partitions"):
+                    log.warning("partitions summary failed (%s); serving 503 until a nodes payload derives",
+                                type(e).__name__)
+                self.derive_failed["partitions"] = True
+        return out
 
     def note(self, source, kind, nbytes):
         with self.lock:
@@ -103,7 +138,7 @@ class State:
 
     def snapshot(self, kind):
         """(raw payload, collected_at, stale_after) of the newest snapshot of kind, or None."""
-        c = self.collectors.get(kind)
+        c = self.collectors.get(DERIVED_SNAPSHOTS.get(kind, kind))
         if c is None or kind not in SNAPSHOT_KINDS:
             return None
         with c.lock:
@@ -618,7 +653,7 @@ def parse_args(argv=None):
                help="file with the bearer token for GET /snapshot/<kind> (%s) on the metrics listener; "
                "else env %sSNAPSHOT_TOKEN; empty = route disabled" % (",".join(SNAPSHOT_KINDS), se.ENV_PREFIX))
     se.setting(p, "--prefix", "/slurm", help="path prefix the reverse proxy forwards")
-    se.setting(p, "--cluster-name", "", help="label GET /jobs/finished returns with its rows, as given "
+    se.setting(p, "--cluster-name", "", help="label GET /jobs/finished and GET /snapshot/partitions return, as given "
                "(one worker serves one cluster); empty = none")
     se.setting(p, "--stale-after", 300, se.positive_int, help="seconds before an unrefreshed snapshot is dropped; "
                "at least twice the push interval the agent announces")
